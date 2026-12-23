@@ -1,0 +1,15 @@
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 07e0858..3d93eb7 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -822,7 +822,9 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+             pthread_mutex_lock(&process_wayland.seat.mutex);
+             wl_seat = process_wayland.seat.wl_seat;
+             if (wl_seat && (surface = data->wayland_surface) &&
+-                wayland_surface_is_toplevel(surface) && button_serial)
++                wayland_surface_is_toplevel(surface) && button_serial &&
++                !(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
++                !(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+             {
+                 if (command == SC_MOVE)
+                 {

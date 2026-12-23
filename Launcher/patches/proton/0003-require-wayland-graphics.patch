@@ -1,0 +1,10 @@
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -644,4 +644,7 @@
+ WINE_AUTOCONF_ARGS = \
+   --enable-werror \
++  --with-wayland \
++  --with-opengl \
++  --with-vulkan \
+   --with-mingw=$(MINGW_TYPE) \
+   --disable-tests

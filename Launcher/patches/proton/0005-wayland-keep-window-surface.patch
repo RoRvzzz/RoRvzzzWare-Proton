@@ -1,0 +1,55 @@
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 3c1286b..822ea38 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -981,9 +981,12 @@ static BOOL load_desktop_driver( HWND hwnd )
+                                                   info->DataLength / sizeof(WCHAR) ));
+         if (info->DataLength != sizeof(nullW) || memcmp( info->Data, nullW, sizeof(nullW) ))
+         {
++            static const WCHAR waylandW[] = {'w','i','n','e','w','a','y','l','a','n','d','.','d','r','v',0};
+             void *ret_ptr;
+             ULONG ret_len;
+             ret = !KeUserModeCallback( NtUserLoadDriver, info->Data, info->DataLength, &ret_ptr, &ret_len );
++            if (ret && info->DataLength == sizeof(waylandW) && !memcmp( info->Data, waylandW, sizeof(waylandW) ))
++                is_wayland_driver = TRUE;
+         }
+         else
+         {
+@@ -1328,6 +1331,7 @@ static const struct user_driver_funcs lazy_load_driver =
+ };
+ 
+ const struct user_driver_funcs *user_driver = &lazy_load_driver;
++BOOL is_wayland_driver = FALSE;
+ 
+ /******************************************************************************
+  *	     __wine_set_user_driver   (win32u.so)
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 324cdbb..36bfe18 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -57,6 +57,7 @@ extern void register_window_surface( struct window_surface *old,
+ extern void *window_surface_get_color( struct window_surface *surface, BITMAPINFO *info );
+ 
+ extern int force_present_to_surface( const RECT *win_rect );
++extern BOOL is_wayland_driver;
+ 
+ /* defwnd.c */
+ extern BOOL adjust_window_rect( RECT *rect, DWORD style, BOOL menu, DWORD ex_style, UINT dpi );
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index f01838e..5a2e28b 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2099,10 +2099,12 @@ static BOOL get_default_window_surface( HWND hwnd, const RECT *surface_rect, str
+ 
+ static BOOL window_clip_client_surfaces( HWND hwnd )
+ {
+-    WND *win = get_win_ptr( hwnd );
++    WND *win;
+     RECT win_rect;
+     BOOL ret;
+ 
++    if (is_wayland_driver) return FALSE;
++    win = get_win_ptr( hwnd );
+     if (!win || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
+     ret = win->clip_clients;
+     win_rect = win->rects.window;

@@ -1,0 +1,8 @@
+build/
+dist/
+__pycache__/
+*.pyc
+*.log
+.toolchain/winsdk
+.toolchain/.setup.*
+Module/src/client/env/libs/*/[A-Z]*.hpp

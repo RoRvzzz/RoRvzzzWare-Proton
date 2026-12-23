@@ -1,0 +1,8 @@
+wine 0001-wayland-input.patch
+. 0002-bound-nested-jobs.patch
+. 0003-require-wayland-graphics.patch
+wine 0004-optional-xkbregistry.patch
+wine 0005-wayland-keep-window-surface.patch
+dxvk 0006-dxvk-context-state-interfaces.patch
+wine 0007-wayland-ignore-fullscreen-move-resize.patch
+wine 0008-x11-xwayland-point-lock.patch

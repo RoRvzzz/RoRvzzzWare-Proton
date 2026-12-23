@@ -1,0 +1,152 @@
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -412,7 +412,10 @@
+     Window   selection_wnd;        /* window used for selection interactions */
+     unsigned long warp_serial;     /* serial number of last pointer warp request */
+     Window   clip_window;          /* window used for cursor clipping */
++    Window   point_lock_win;
++    POINT    point_lock_pos;
+     BOOL     clipping_cursor;      /* whether thread is currently clipping the cursor */
++    BOOL     point_lock_hidden;
+     Atom    *net_supported;        /* list of _NET_SUPPORTED atoms */
+     int      net_supported_count;  /* number of _NET_SUPPORTED atoms */
+     UINT     net_wm_state_mask;    /* mask of supported _NET_WM_STATE *bits */
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -453,6 +453,50 @@
+ #endif /* HAVE_X11_EXTENSIONS_XINPUT2_H */
+ 
+ /***********************************************************************
++ *		is_xwayland_server / get_point_lock_window
++ */
++static BOOL is_xwayland_server(void)
++{
++    static int cached = -1;
++    if (cached < 0) cached = X11DRV_HasWindowManager( "xwayland" ) ? 1 : 0;
++    return cached != 0;
++}
++
++static Window get_point_lock_window( Display *display )
++{
++    Window focus_win = 0;
++    HWND focus_hwnd = 0;
++    int revert;
++
++    XGetInputFocus( display, &focus_win, &revert );
++    if (focus_win && !XFindContext( display, focus_win, winContext, (char **)&focus_hwnd ))
++    {
++        Window whole = X11DRV_get_whole_window( focus_hwnd );
++        if (whole) return whole;
++    }
++    focus_hwnd = NtUserGetForegroundWindow();
++    return focus_hwnd ? X11DRV_get_whole_window( focus_hwnd ) : 0;
++}
++
++static void restore_point_lock_cursor( struct x11drv_thread_data *data )
++{
++    int wx, wy;
++    Window child;
++
++    if (!data->point_lock_hidden) return;
++
++    if (data->point_lock_win &&
++        XTranslateCoordinates( data->display, root_window, data->point_lock_win,
++                               data->point_lock_pos.x, data->point_lock_pos.y,
++                               &wx, &wy, &child ))
++    {
++        data->warp_serial = NextRequest( data->display );
++        XWarpPointer( data->display, None, data->point_lock_win, 0, 0, 0, 0, wx, wy );
++        XFlush( data->display );
++    }
++}
++
++/***********************************************************************
+  *		grab_clipping_window
+  *
+  * Start a pointer grab on the clip window.
+@@ -488,6 +532,55 @@
+     /* enable XInput2 unless we are already clipping */
+     if (!data->clipping_cursor) x11drv_xinput2_enable( data->display, DefaultRootWindow( data->display ) );
+ 
++    if (is_xwayland_server() && clip->right - clip->left == 1 && clip->bottom - clip->top == 1)
++    {
++        Window lock_win = get_point_lock_window( data->display );
++        if (lock_win)
++        {
++            TRACE( "point-locking %s on win %lx\n", wine_dbgstr_rect(clip), lock_win );
++            if (!data->clipping_cursor || !data->point_lock_hidden) XUnmapWindow( data->display, clip_window );
++            data->point_lock_win = lock_win;
++            data->point_lock_pos = virtual_screen_to_root( clip->left, clip->top );
++#ifdef SONAME_LIBXFIXES
++            if (!data->point_lock_hidden && pXFixesHideCursor && pXFixesShowCursor)
++            {
++                pXFixesHideCursor( data->display, root_window );
++                data->point_lock_hidden = TRUE;
++            }
++#endif
++            data->warp_serial = NextRequest( data->display );
++            if (!XGrabPointer( data->display, lock_win, False,
++                               PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
++                               GrabModeAsync, GrabModeAsync, lock_win, None, CurrentTime ))
++            {
++                clipping_cursor = TRUE;
++                clip_rect = *clip;
++                data->clipping_cursor = TRUE;
++                return TRUE;
++            }
++#ifdef SONAME_LIBXFIXES
++            if (data->point_lock_hidden && pXFixesShowCursor)
++            {
++                pXFixesShowCursor( data->display, root_window );
++                data->point_lock_hidden = FALSE;
++            }
++#endif
++            data->point_lock_win = 0;
++            x11drv_xinput2_disable( data->display, DefaultRootWindow( data->display ) );
++            return FALSE;
++        }
++    }
++
++    if (data->point_lock_hidden)
++    {
++        restore_point_lock_cursor( data );
++#ifdef SONAME_LIBXFIXES
++        if (pXFixesShowCursor) pXFixesShowCursor( data->display, root_window );
++#endif
++        data->point_lock_hidden = FALSE;
++    }
++    data->point_lock_win = 0;
++
+     TRACE( "clipping to %s win %lx\n", wine_dbgstr_rect(clip), clip_window );
+ 
+     if (!data->clipping_cursor) XUnmapWindow( data->display, clip_window );
+@@ -544,8 +637,17 @@
+     if (!clip_window) return;
+ 
+     TRACE( "no longer clipping\n" );
++    restore_point_lock_cursor( data );
+     XUnmapWindow( data->display, clip_window );
+     if (clipping_cursor) XUngrabPointer( data->display, CurrentTime );
++#ifdef SONAME_LIBXFIXES
++    if (data->point_lock_hidden && pXFixesShowCursor)
++    {
++        pXFixesShowCursor( data->display, root_window );
++        data->point_lock_hidden = FALSE;
++    }
++#endif
++    data->point_lock_win = 0;
+     clipping_cursor = FALSE;
+     data->clipping_cursor = FALSE;
+     x11drv_xinput2_disable( data->display, DefaultRootWindow( data->display ) );
+@@ -1652,8 +1754,11 @@
+ BOOL X11DRV_MotionNotify( HWND hwnd, XEvent *xev )
+ {
+     XMotionEvent *event = &xev->xmotion;
++    struct x11drv_thread_data *data = x11drv_thread_data();
+     INPUT input;
+ 
++    if (data && data->point_lock_hidden) return TRUE;
++
+     TRACE( "hwnd %p/%lx pos %d,%d is_hint %d serial %lu\n",
+            hwnd, event->window, event->x, event->y, event->is_hint, event->serial );
+ 

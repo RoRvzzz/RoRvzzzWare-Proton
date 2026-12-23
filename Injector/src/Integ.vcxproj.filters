@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="core">
+      <UniqueIdentifier>{1c4a8e02-6b71-4d19-9f3a-2e7b5c8d1041}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="process">
+      <UniqueIdentifier>{2d5b9f13-7c82-4e2a-a04b-3f8c6d9e2152}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="injection">
+      <UniqueIdentifier>{3e6ca024-8d93-4f3b-b15c-409d7eaf3263}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="external">
+      <UniqueIdentifier>{4f7db135-9ea4-4a4c-c26d-51ae8fb04374}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="main.cpp">
+      <Filter>core</Filter>
+    </ClCompile>
+    <ClCompile Include="process.cpp">
+      <Filter>process</Filter>
+    </ClCompile>
+    <ClCompile Include="memory.cpp">
+      <Filter>process</Filter>
+    </ClCompile>
+    <ClCompile Include="shellcode.cpp">
+      <Filter>injection</Filter>
+    </ClCompile>
+    <ClCompile Include="thread_pool.cpp">
+      <Filter>injection</Filter>
+    </ClCompile>
+    <ClCompile Include="inject.cpp">
+      <Filter>injection</Filter>
+    </ClCompile>
+    <ClCompile Include="external.cpp">
+      <Filter>external</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="patches.h">
+      <Filter>core</Filter>
+    </ClInclude>
+    <ClInclude Include="process.h">
+      <Filter>process</Filter>
+    </ClInclude>
+    <ClInclude Include="memory.h">
+      <Filter>process</Filter>
+    </ClInclude>
+    <ClInclude Include="ntdll.h">
+      <Filter>process</Filter>
+    </ClInclude>
+    <ClInclude Include="shellcode.h">
+      <Filter>injection</Filter>
+    </ClInclude>
+    <ClInclude Include="thread_pool.h">
+      <Filter>injection</Filter>
+    </ClInclude>
+    <ClInclude Include="inject.h">
+      <Filter>injection</Filter>
+    </ClInclude>
+    <ClInclude Include="external.h">
+      <Filter>external</Filter>
+    </ClInclude>
+  </ItemGroup>
+</Project>

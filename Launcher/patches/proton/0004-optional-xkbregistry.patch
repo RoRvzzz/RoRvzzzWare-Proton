@@ -1,0 +1,175 @@
+diff --git a/configure.ac b/configure.ac
+index 370857c..7340774 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1430,7 +1430,11 @@ then
+     WINE_PACKAGE_FLAGS(XKBCOMMON,[xkbcommon],,,,
+         [AC_CHECK_LIB(xkbcommon,xkb_context_new,[:],[XKBCOMMON_LIBS=""],[$XKBCOMMON_LIBS])])
+     WINE_PACKAGE_FLAGS(XKBREGISTRY,[xkbregistry],,,,
+-        [AC_CHECK_LIB(xkbregistry,rxkb_context_new,[:],[XKBREGISTRY_LIBS=""],[$XKBREGISTRY_LIBS])])
++        [AC_CHECK_HEADER([xkbcommon/xkbregistry.h],
++           [AC_CHECK_LIB(xkbregistry,rxkb_context_new,
++              [AC_DEFINE(HAVE_LIBXKBREGISTRY, 1, [Define if we have the xkbregistry development environment])],
++              [XKBREGISTRY_LIBS=""],[$XKBREGISTRY_LIBS])],
++           [XKBREGISTRY_LIBS=""])])
+     if test "x$with_opengl" != "xno"
+     then
+         WINE_PACKAGE_FLAGS(WAYLAND_EGL,[wayland-egl],,,,
+@@ -1445,7 +1449,7 @@ then
+         fi
+     fi
+ fi
+-WINE_NOTICE_WITH(wayland, [test -z "$WAYLAND_CLIENT_LIBS" -o -z "$WAYLAND_SCANNER" -o -z "$XKBCOMMON_LIBS" -o -z "$XKBREGISTRY_LIBS" -o "$ac_cv_header_linux_input_h" = "no"],
++WINE_NOTICE_WITH(wayland, [test -z "$WAYLAND_CLIENT_LIBS" -o -z "$WAYLAND_SCANNER" -o -z "$XKBCOMMON_LIBS" -o "$ac_cv_header_linux_input_h" = "no"],
+                  [Wayland ${notice_platform}development files not found, the Wayland driver won't be supported.],
+                  [enable_winewayland_drv])
+ 
+diff --git a/dlls/winewayland.drv/wayland_keyboard.c b/dlls/winewayland.drv/wayland_keyboard.c
+index 648b7f9..0532753 100644
+--- a/dlls/winewayland.drv/wayland_keyboard.c
++++ b/dlls/winewayland.drv/wayland_keyboard.c
+@@ -25,6 +25,10 @@
+ 
+ #include "config.h"
+ #include <stdlib.h>
++#ifndef HAVE_LIBXKBREGISTRY
++#include <dlfcn.h>
++#include <stdbool.h>
++#endif
+ 
+ #include <linux/input.h>
+ #undef SW_MAX /* Also defined in winuser.rh */
+@@ -74,6 +78,53 @@ static struct list xkb_layouts = LIST_INIT(xkb_layouts);
+ 
+ /* These are only used from the wayland event thread and don't need locking */
+ static struct rxkb_context *rxkb_context;
++#ifndef HAVE_LIBXKBREGISTRY
++struct rxkb_context;
++struct rxkb_layout;
++static void *rxkb_lib;
++static struct rxkb_context *(*p_rxkb_context_new)(int);
++static bool (*p_rxkb_context_parse_default_ruleset)(struct rxkb_context *);
++static struct rxkb_context *(*p_rxkb_context_unref)(struct rxkb_context *);
++static struct rxkb_layout *(*p_rxkb_layout_first)(struct rxkb_context *);
++static struct rxkb_layout *(*p_rxkb_layout_next)(struct rxkb_layout *);
++static const char *(*p_rxkb_layout_get_description)(struct rxkb_layout *);
++static const char *(*p_rxkb_layout_get_name)(struct rxkb_layout *);
++static const char *(*p_rxkb_layout_get_variant)(struct rxkb_layout *);
++
++static void wayland_rxkb_init(void)
++{
++    if (!(rxkb_lib = dlopen("libxkbregistry.so.0", RTLD_LAZY)))
++    {
++        WARN("libxkbregistry.so.0 unavailable; falling back to default XKB layout metadata\n");
++        return;
++    }
++#define LOAD_RXKB(sym) if (!(p_##sym = dlsym(rxkb_lib, #sym))) goto fail
++    LOAD_RXKB(rxkb_context_new);
++    LOAD_RXKB(rxkb_context_parse_default_ruleset);
++    LOAD_RXKB(rxkb_context_unref);
++    LOAD_RXKB(rxkb_layout_first);
++    LOAD_RXKB(rxkb_layout_next);
++    LOAD_RXKB(rxkb_layout_get_description);
++    LOAD_RXKB(rxkb_layout_get_name);
++    LOAD_RXKB(rxkb_layout_get_variant);
++#undef LOAD_RXKB
++    if (!(rxkb_context = p_rxkb_context_new(0))
++            || !p_rxkb_context_parse_default_ruleset(rxkb_context))
++    {
++        WARN("Failed to parse default Xkb ruleset via libxkbregistry\n");
++        if (rxkb_context)
++        {
++            p_rxkb_context_unref(rxkb_context);
++            rxkb_context = NULL;
++        }
++        goto fail;
++    }
++    return;
++fail:
++    dlclose(rxkb_lib);
++    rxkb_lib = NULL;
++}
++#endif
+ static HKL keyboard_hkl; /* the HKL matching the currently active xkb group */
+ 
+ static void xkb_layout_addref(struct layout *layout)
+@@ -604,6 +655,8 @@ static BOOL find_xkb_layout_variant(const char *name, const char **layout, const
+ {
+     struct rxkb_layout *iter;
+ 
++    if (!rxkb_context) return FALSE;
++#ifdef HAVE_LIBXKBREGISTRY
+     for (iter = rxkb_layout_first(rxkb_context); iter; iter = rxkb_layout_next(iter))
+     {
+         const char *desc = rxkb_layout_get_description(iter);
+@@ -614,6 +667,18 @@ static BOOL find_xkb_layout_variant(const char *name, const char **layout, const
+             return TRUE;
+         }
+     }
++#else
++    for (iter = p_rxkb_layout_first(rxkb_context); iter; iter = p_rxkb_layout_next(iter))
++    {
++        const char *desc = p_rxkb_layout_get_description(iter);
++        if (desc && !strcmp(name, desc))
++        {
++            *layout = p_rxkb_layout_get_name(iter);
++            *variant = p_rxkb_layout_get_variant(iter);
++            return TRUE;
++        }
++    }
++#endif
+ 
+     return FALSE;
+ }
+@@ -900,12 +965,16 @@ void wayland_keyboard_init(struct wl_keyboard *wl_keyboard)
+     struct wayland_keyboard *keyboard = &process_wayland.keyboard;
+     struct xkb_context *xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+ 
++#ifdef HAVE_LIBXKBREGISTRY
+     if (!(rxkb_context = rxkb_context_new(RXKB_CONTEXT_NO_FLAGS))
+             || !rxkb_context_parse_default_ruleset(rxkb_context))
+     {
+         ERR("Failed to parse default Xkb ruleset\n");
+         return;
+     }
++#else
++    wayland_rxkb_init();
++#endif
+ 
+     if (!xkb_context)
+     {
+@@ -948,9 +1017,20 @@ void wayland_keyboard_deinit(void)
+ 
+     if (rxkb_context)
+     {
++#ifdef HAVE_LIBXKBREGISTRY
+         rxkb_context_unref(rxkb_context);
++#else
++        p_rxkb_context_unref(rxkb_context);
++#endif
+         rxkb_context = NULL;
+     }
++#ifndef HAVE_LIBXKBREGISTRY
++    if (rxkb_lib)
++    {
++        dlclose(rxkb_lib);
++        rxkb_lib = NULL;
++    }
++#endif
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 7010f5b..ea40e68 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -28,7 +28,9 @@
+ #include <pthread.h>
+ #include <wayland-client.h>
+ #include <xkbcommon/xkbcommon.h>
++#ifdef HAVE_LIBXKBREGISTRY
+ #include <xkbcommon/xkbregistry.h>
++#endif
+ #include "cursor-shape-v1-client-protocol.h"
+ #include "pointer-constraints-unstable-v1-client-protocol.h"
+ #include "relative-pointer-unstable-v1-client-protocol.h"

@@ -1,0 +1,190 @@
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index c4fdb33..50d2c88 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -432,6 +432,7 @@ void wayland_pointer_deinit(void)
+     }
+     wl_pointer_release(pointer->wl_pointer);
+     pointer->wl_pointer = NULL;
++    pointer->point_lock_hwnd = NULL;
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
+@@ -771,7 +772,7 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
+     }
+ 
+     pthread_mutex_lock(&pointer->mutex);
+-    if (pointer->focused_hwnd == hwnd)
++    if (pointer->focused_hwnd == hwnd && pointer->point_lock_hwnd != hwnd)
+     {
+         if ((!use_hcursor && pointer->wp_cursor_shape_device_v1) ||
+             (use_hcursor && hcursor && wayland_pointer_set_cursor_shape(hcursor)))
+@@ -880,7 +881,22 @@ static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
+         return;
+     }
+ 
+-    is_visible = pointer->cursor.wl_surface || pointer->wp_cursor_shape_device_v1;
++    if (wl_surface && pointer->wl_pointer && process_wayland.zwp_relative_pointer_manager_v1 &&
++        pointer->focused_hwnd && pointer->focused_hwnd == wl_surface_get_user_data(wl_surface) &&
++        confine_rect && confine_rect->right - confine_rect->left == 1 &&
++        confine_rect->bottom - confine_rect->top == 1)
++    {
++        if (pointer->point_lock_hwnd != pointer->focused_hwnd)
++        {
++            pointer->point_lock_hwnd = pointer->focused_hwnd;
++            wl_pointer_set_cursor(pointer->wl_pointer, pointer->enter_serial, NULL, 0, 0);
++            TRACE("Hiding pointer for single-pixel clip on %p\n", pointer->point_lock_hwnd);
++        }
++    }
++    else pointer->point_lock_hwnd = NULL;
++
++    is_visible = !pointer->point_lock_hwnd &&
++                 (pointer->cursor.wl_surface || pointer->wp_cursor_shape_device_v1);
+     needs_lock = wl_surface &&
+                  (((confine_rect || covers_vscreen) && !is_visible) || force_lock) &&
+                  pointer->wl_pointer;
+@@ -1036,6 +1052,7 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+     struct wayland_surface *surface = NULL;
+     struct wayland_win_data *data;
+     BOOL covers_vscreen = FALSE;
++    HWND restore;
+     RECT confine_rect;
+     POINT cursor_pos;
+     int warp_x, warp_y;
+@@ -1059,6 +1076,7 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+     wayland_win_data_release(data);
+ 
+     pthread_mutex_lock(&pointer->mutex);
++    restore = pointer->point_lock_hwnd;
+     if (wl_surface && pointer->pending_warp)
+     {
+         wayland_pointer_update_constraint(wl_surface, NULL, FALSE, TRUE);
+@@ -1088,8 +1106,11 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+                                       (clip && wl_surface) ? &confine_rect : NULL,
+                                       covers_vscreen,
+                                       FALSE);
++    if (pointer->point_lock_hwnd || restore != pointer->focused_hwnd) restore = NULL;
+     pthread_mutex_unlock(&pointer->mutex);
+ 
++    if (restore) wayland_set_cursor(restore, NULL, FALSE);
++
+     wl_display_flush(process_wayland.wl_display);
+ 
+     return TRUE;
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 9452d23..7010f5b 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -110,6 +110,7 @@ struct wayland_pointer
+     struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1;
+     HWND focused_hwnd;
+     HWND constraint_hwnd;
++    HWND point_lock_hwnd;
+     BOOL pending_warp;
+     uint32_t enter_serial;
+     uint32_t button_serial;
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 07e0858..06e0252 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -495,7 +495,7 @@ static void wayland_configure_window(HWND hwnd)
+     BOOL needs_enter_size_move = FALSE;
+     BOOL needs_exit_size_move = FALSE;
+     struct wayland_win_data *data;
+-    RECT rect;
++    RECT rect, prev_rect;
+ 
+     if (!(data = wayland_win_data_get(hwnd))) return;
+     if (!(surface = data->wayland_surface))
+@@ -575,6 +575,7 @@ static void wayland_configure_window(HWND hwnd)
+ 
+     wayland_surface_coords_to_window(surface, width, height,
+                                      &window_width, &window_height);
++    prev_rect = data->rects.window;
+ 
+     wayland_win_data_release(data);
+ 
+@@ -586,6 +587,74 @@ static void wayland_configure_window(HWND hwnd)
+     flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE;
+     if (window_width == 0 || window_height == 0) flags |= SWP_NOSIZE;
+ 
++    SetRect(&rect, 0, 0, window_width, window_height);
++    OffsetRect(&rect, prev_rect.left, prev_rect.top);
++    if ((state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
++        rect.right > rect.left && rect.bottom > rect.top)
++    {
++        int req_w = rect.right - rect.left;
++        int req_h = rect.bottom - rect.top;
++        HMONITOR monitor = NtUserMonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
++        MONITORINFO info = { .cbSize = sizeof(info) };
++        RECT target = {0};
++        BOOL matched = FALSE;
++
++        if (monitor && NtUserGetMonitorInfo(monitor, &info) &&
++            info.rcMonitor.right - info.rcMonitor.left == req_w &&
++            info.rcMonitor.bottom - info.rcMonitor.top == req_h)
++        {
++            target = info.rcMonitor;
++            matched = TRUE;
++        }
++        else
++        {
++            RECT probes[16];
++            unsigned int count = 0, i;
++            struct wayland_output *output;
++
++            pthread_mutex_lock(&process_wayland.output_mutex);
++            wl_list_for_each(output, &process_wayland.output_list, link)
++            {
++                if (count >= ARRAY_SIZE(probes)) break;
++                if (output->current.logical_w > 0 && output->current.logical_h > 0)
++                {
++                    SetRect(&probes[count], output->current.logical_x, output->current.logical_y,
++                            output->current.logical_x + output->current.logical_w,
++                            output->current.logical_y + output->current.logical_h);
++                    count++;
++                }
++            }
++            pthread_mutex_unlock(&process_wayland.output_mutex);
++
++            for (i = 0; i < count; i++)
++            {
++                monitor = NtUserMonitorFromRect(&probes[i], MONITOR_DEFAULTTONEAREST);
++                info.cbSize = sizeof(info);
++                if (monitor && NtUserGetMonitorInfo(monitor, &info) &&
++                    info.rcMonitor.right - info.rcMonitor.left == req_w &&
++                    info.rcMonitor.bottom - info.rcMonitor.top == req_h)
++                {
++                    target = info.rcMonitor;
++                    matched = TRUE;
++                    break;
++                }
++            }
++        }
++
++        if (matched)
++        {
++            if (target.left != prev_rect.left || target.top != prev_rect.top)
++                flags &= ~SWP_NOMOVE;
++            if (req_w != prev_rect.right - prev_rect.left ||
++                req_h != prev_rect.bottom - prev_rect.top)
++                flags &= ~SWP_NOSIZE;
++            if ((flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE))
++                TRACE("Aligning fullscreen window %p from %s to %s\n", hwnd,
++                      wine_dbgstr_rect(&prev_rect), wine_dbgstr_rect(&target));
++            rect = target;
++        }
++    }
++
+     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+     if (!(state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) != !(style & WS_MAXIMIZE))
+         NtUserSetWindowLong(hwnd, GWL_STYLE, style ^ WS_MAXIMIZE, FALSE);
+@@ -601,8 +670,6 @@ static void wayland_configure_window(HWND hwnd)
+         flags |= SWP_NOSENDCHANGING;
+     }
+ 
+-    SetRect(&rect, 0, 0, window_width, window_height);
+-    OffsetRect(&rect, data->rects.window.left, data->rects.window.top);
+     NtUserSetRawWindowPos(hwnd, rect, flags, FALSE);
+ }
+ 

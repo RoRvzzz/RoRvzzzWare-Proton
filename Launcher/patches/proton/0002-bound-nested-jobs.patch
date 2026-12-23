@@ -1,0 +1,26 @@
+diff --git a/make/rules-cargo.mk b/make/rules-cargo.mk
+index 056a306..9d19a96 100644
+--- a/make/rules-cargo.mk
++++ b/make/rules-cargo.mk
+@@ -16,7 +16,7 @@ $$(OBJ)/.$(1)-$(3)-build:
+ 	@echo ":: building $(1)-$(3)..." >&2
+ 	cd $$($(2)_SRC) && env $$($(2)_$(3)_ENV) \
+ 	cargo build $(--quiet?) --release \
+-	      $$(filter -j%,$$(MAKEFLAGS)) \
++	      --jobs 1 \
+ 	      --target-dir $$($(2)_$(3)_OBJ) \
+ 	      $$($(3)-$(4)_CARGO_ARGS) \
+ 	      $$($(2)_CARGO_ARGS) \
+diff --git a/make/rules-meson.mk b/make/rules-meson.mk
+index 2b55b39..8dc0744 100644
+--- a/make/rules-meson.mk
++++ b/make/rules-meson.mk
+@@ -62,7 +62,7 @@ $$(OBJ)/.$(1)-$(3)-configure: $$($(2)_SRC)/meson.build
+ $$(OBJ)/.$(1)-$(3)-build:
+ 	@echo ":: building $(1)-$(3)..." >&2
+ 	+env $$($(2)_$(3)_ENV) \
+-	ninja -C "$$($(2)_$(3)_OBJ)" install
++	ninja -j1 -C "$$($(2)_$(3)_OBJ)" install
+ 	touch $$@
+ endif
+ endef
