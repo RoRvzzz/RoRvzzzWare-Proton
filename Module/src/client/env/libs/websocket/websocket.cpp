@@ -30,15 +30,20 @@ namespace Websocket
 {
 namespace
 {
+struct inbound_message
+{
+    std::string data;
+    bool binary = false;
+};
+
 struct connection
 {
     HINTERNET session = nullptr;
     HINTERNET client = nullptr;
     HINTERNET socket = nullptr;
 
-    std::thread reader;
     std::mutex lock;
-    std::deque<std::string> inbox;
+    std::deque<inbound_message> inbox;
 
     std::atomic<bool> closed{false};
     std::atomic<bool> stopping{false};
@@ -160,17 +165,12 @@ void release(const std::shared_ptr<connection>& state)
 {
     state->stopping = true;
     shut(state);
-
-    if (state->reader.joinable())
-        state->reader.detach();
-
-    if (!state->reader.joinable() && !state->session && !state->client && !state->socket)
-        return;
 }
 
 void pump(std::shared_ptr<connection> state)
 {
     std::string message;
+    bool binary = false;
     char chunk[4096];
 
     while (!state->stopping.load())
@@ -199,6 +199,10 @@ void pump(std::shared_ptr<connection> state)
             break;
         }
 
+        if (kind == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE ||
+            kind == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE)
+            binary = true;
+
         if (read > 0)
             message.append(chunk, read);
 
@@ -207,13 +211,15 @@ void pump(std::shared_ptr<connection> state)
         if (!complete)
             continue;
 
+        size_t messageSize = message.size();
         {
             std::lock_guard<std::mutex> guard(state->lock);
-            state->inbox.push_back(message);
+            state->inbox.push_back(inbound_message{std::move(message), binary});
         }
-        LOGF("WebSocket", "pump recv len=%zu", message.size());
+        LOGF("WebSocket", "pump recv len=%zu binary=%d", messageSize, binary ? 1 : 0);
 
         message.clear();
+        binary = false;
     }
 
     state->closed = true;
@@ -312,7 +318,7 @@ bool ConnectBlocking(const address& target, std::shared_ptr<connection>& outStat
 
 int RegisterConnection(lua_State* L, std::shared_ptr<connection> state)
 {
-    state->reader = std::thread(pump, state);
+    std::thread(pump, state).detach();
 
     std::uint64_t id = 0;
     {
@@ -376,19 +382,23 @@ int poll(lua_State* L)
         return 2;
     }
 
-    std::deque<std::string> taken;
+    std::deque<inbound_message> taken;
     {
         std::lock_guard<std::mutex> guard(state->lock);
         taken.swap(state->inbox);
     }
 
-    lua_checkstack(L, 3);
+    lua_checkstack(L, 6);
     lua_createtable(L, static_cast<int>(taken.size()), 0);
 
     int written = 0;
-    for (const std::string& message : taken)
+    for (const inbound_message& message : taken)
     {
-        lua_pushlstring(L, message.data(), message.size());
+        lua_createtable(L, 2, 0);
+        lua_pushlstring(L, message.data.data(), message.data.size());
+        lua_rawseti(L, -2, 1);
+        lua_pushboolean(L, message.binary ? 1 : 0);
+        lua_rawseti(L, -2, 2);
         lua_rawseti(L, -2, ++written);
     }
 
@@ -449,7 +459,7 @@ int send(lua_State* L)
     const char* message = luaL_checklstring(L, 2, &length);
 
     if (!state || state->closed.load() || state->stopping.load())
-        luaL_error(L, "the socket is closed");
+        return 0;
 
     HINTERNET sock = nullptr;
     {
@@ -457,7 +467,7 @@ int send(lua_State* L)
         sock = state->socket;
     }
     if (!sock)
-        luaL_error(L, "the socket is closed");
+        return 0;
 
     WINHTTP_WEB_SOCKET_BUFFER_TYPE bufferType = WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
     if (lua_isboolean(L, 3))

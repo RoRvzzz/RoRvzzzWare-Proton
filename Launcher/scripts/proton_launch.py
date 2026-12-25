@@ -484,8 +484,8 @@ def main(argv=None):
     parser.add_argument("--check", action="store_true",
                         help="Print resolved Xwayland, Proton, prefix, WebView2, and command without running")
     parser.add_argument("--exec", dest="exec_path",
-                        help="Run an arbitrary Windows exe in the same prefix instead of Roblox "
-                             "(e.g. the injector). Its cwd is the exe's own directory.")
+                        help="Run an arbitrary Windows exe in the same prefix instead of Roblox. "
+                             "Its cwd is the exe's own directory.")
     parser.add_argument("roblox_args", nargs=argparse.REMAINDER,
                         help="Arguments passed to RobloxPlayerBeta.exe (default: --app)")
     args = parser.parse_args(argv)

@@ -8,6 +8,8 @@
 #include "core/scheduler/scheduler.hpp"
 #include "renderer/render_chain.hpp"
 #include "renderer/ui/ui.hpp"
+#include "renderer/ui/platform_logo.hpp"
+#include "renderer/ui/platform_logo_pixels.hpp"
 
 #include <imgui/addons/imgui_notify.h>
 #include <intrin.h>
@@ -32,9 +34,12 @@ bool module::core::graphics::c_graphics::show_ui = false;
 int module::core::graphics::c_graphics::vsync_override = -1;
 std::atomic<bool> module::core::graphics::c_graphics::capturing_toggle_key{false};
 
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
 namespace
 {
 std::atomic<UINT> g_toggle_key{VK_INSERT};
+std::atomic<bool> g_text_input_active{false};
 std::atomic<bool> g_toggle_key_loaded{false};
 
 std::filesystem::path get_toggle_key_path()
@@ -356,23 +361,17 @@ void module::core::graphics::c_graphics::initialize()
     DXGI_SWAP_CHAIN_DESC desc{};
     ID3D11Device* acquired_device = nullptr;
     ID3D11DeviceContext* acquired_context = nullptr;
-    bool ready = false;
-    constexpr size_t maximum_attempts = 300;
-    for (size_t attempt = 0; attempt < maximum_attempts; ++attempt)
+    for (size_t attempt = 1;; ++attempt)
     {
         const uintptr_t render_job = task_scheduler::GetJobByTypeName("RenderJob");
         if (detail::resolve_swapchain(render_job, candidate) &&
             acquire_render_device(candidate.swapchain, desc, acquired_device, acquired_context))
         {
-            ready = true;
             break;
         }
+        if (attempt == 300)
+            LOGF("Graphics", "RenderJob swapchain is not ready after 30 seconds; still waiting");
         Sleep(100);
-    }
-    if (!ready)
-    {
-        LOGF("Graphics", "RenderJob swapchain was not ready after 30 seconds; initialization skipped");
-        return;
     }
     swapchain = candidate.swapchain;
     window_handle = desc.OutputWindow;
@@ -622,10 +621,11 @@ bool module::core::graphics::c_graphics::initialize_imgui()
 
     style.ScaleAllSizes(dpi_scale);
 
+    auto create_texture = [&](const unsigned char* pixels, int width, int height) -> void*
     {
         D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = (UINT)ui::icon_atlas_width;
-        desc.Height = (UINT)ui::icon_atlas_height;
+        desc.Width = (UINT)width;
+        desc.Height = (UINT)height;
         desc.MipLevels = 1;
         desc.ArraySize = 1;
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -633,23 +633,26 @@ bool module::core::graphics::c_graphics::initialize_imgui()
         desc.Usage = D3D11_USAGE_IMMUTABLE;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-        std::vector<unsigned char> rgba(sizeof(ui::icon_atlas_alpha) * 4, 255);
-        for (size_t i = 0; i < sizeof(ui::icon_atlas_alpha); ++i)
-            rgba[i * 4 + 3] = ui::icon_atlas_alpha[i];
-
         D3D11_SUBRESOURCE_DATA data{};
-        data.pSysMem = rgba.data();
-        data.SysMemPitch = (UINT)ui::icon_atlas_width * 4;
+        data.pSysMem = pixels;
+        data.SysMemPitch = (UINT)width * 4;
 
         ID3D11Texture2D* texture = nullptr;
-        if (SUCCEEDED(d3d11_device->CreateTexture2D(&desc, &data, &texture)))
-        {
-            ID3D11ShaderResourceView* view = nullptr;
-            if (SUCCEEDED(d3d11_device->CreateShaderResourceView(texture, nullptr, &view)))
-                ui::c_ui::icon_atlas = view;
-            texture->Release();
-        }
-    }
+        if (FAILED(d3d11_device->CreateTexture2D(&desc, &data, &texture)))
+            return nullptr;
+        ID3D11ShaderResourceView* view = nullptr;
+        if (FAILED(d3d11_device->CreateShaderResourceView(texture, nullptr, &view)))
+            view = nullptr;
+        texture->Release();
+        return view;
+    };
+
+    std::vector<unsigned char> icons(sizeof(ui::icon_atlas_alpha) * 4, 255);
+    for (size_t i = 0; i < sizeof(ui::icon_atlas_alpha); ++i)
+        icons[i * 4 + 3] = ui::icon_atlas_alpha[i];
+    ui::c_ui::icon_atlas = create_texture(icons.data(), ui::icon_atlas_width, ui::icon_atlas_height);
+    ui::platform_logo_texture =
+        create_texture(ui::platform_logo_rgba, ui::platform_logo_width, ui::platform_logo_height);
 
     ui::c_ui::initialize();
 
@@ -714,6 +717,7 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     ImGui::RenderNotifications();
 
     ImGui::Render();
+    g_text_input_active.store(ImGui::GetIO().WantTextInput, std::memory_order_release);
 
     ui::c_ui::apply_draw_fx();
 
@@ -738,6 +742,11 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     }
 
     graphics->d3d11_devicecontext->OMSetRenderTargets(1, &graphics->d3d11_rendertargetview, nullptr);
+    {
+        const ImVec2 display = ImGui::GetIO().DisplaySize;
+        Drawing::RenderShaders(graphics->d3d11_device, graphics->d3d11_devicecontext, static_cast<int>(display.x),
+                               static_cast<int>(display.y), static_cast<float>(ImGui::GetTime()));
+    }
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
     fontLock.unlock();
@@ -766,8 +775,9 @@ get_raw_input_buffer_t org_get_raw_input_buffer = nullptr;
 get_async_key_state_t org_get_async_key_state = nullptr;
 get_key_state_t org_get_key_state = nullptr;
 
-uintptr_t g_self_base = 0;
-uintptr_t g_self_end = 0;
+const uintptr_t g_self_base = reinterpret_cast<uintptr_t>(&__ImageBase);
+const uintptr_t g_self_end = g_self_base + reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_self_base + __ImageBase.e_lfanew)
+                                               ->OptionalHeader.SizeOfImage;
 
 __forceinline bool caller_is_overlay()
 {
@@ -879,13 +889,6 @@ void install_raw_input_hooks()
     std::call_once(once,
                    []()
                    {
-                       MEMORY_BASIC_INFORMATION mbi{};
-                       if (VirtualQuery(reinterpret_cast<LPCVOID>(&caller_is_overlay), &mbi, sizeof(mbi)))
-                       {
-                           g_self_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
-                           g_self_end = g_self_base + mbi.RegionSize;
-                       }
-
                        HMODULE user32 = GetModuleHandleW(L"user32.dll");
                        if (!user32)
                            return;
@@ -997,10 +1000,13 @@ LRESULT CALLBACK module::core::graphics::c_graphics::hk_wndproc(HWND hwnd, UINT 
             }
         }
         const UINT toggle_vk = get_toggle_key();
-        const bool is_toggle = (wparam == toggle_vk) ||
-                               (toggle_vk == VK_INSERT && (wparam == VK_END || wparam == VK_F2)) || (wparam == VK_END);
-        if (is_toggle && FeatureGates::InternalUI())
+        const bool is_edit_key = wparam < VK_F1 || wparam > VK_F24;
+        const bool typing = show_ui && g_text_input_active.load(std::memory_order_acquire);
+        const bool is_toggle = wparam == toggle_vk || wparam == VK_END || (toggle_vk == VK_INSERT && wparam == VK_F2);
+        if (is_toggle && !(typing && is_edit_key) && FeatureGates::InternalUI())
         {
+            if (lparam & (1 << 30))
+                return true;
             show_ui = !show_ui;
             if (show_ui)
                 release_held_game_inputs(hwnd, graphics->org_window_proc);

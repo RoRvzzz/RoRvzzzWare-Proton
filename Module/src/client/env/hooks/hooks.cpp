@@ -13,6 +13,8 @@
 #include <lgc.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <unordered_map>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
@@ -28,7 +30,6 @@
 lua_CFunction original_index = nullptr;
 lua_CFunction original_newindex = nullptr;
 lua_CFunction original_namecall = nullptr;
-static const char g_NativeInstanceIndexKey = 0;
 
 static const std::vector<const char*> blocked_func_names = {
     "OpenScreenshotsFolder",
@@ -177,6 +178,51 @@ static const std::vector<const char*> blocked_func_names = {
     "DumpToFileAsync",
     "Run",
 };
+static bool SafeReadPtr(uintptr_t addr, uintptr_t& out)
+{
+    if (!addr || addr < 0x10000)
+        return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) != sizeof(mbi))
+        return false;
+    if ((mbi.State & MEM_COMMIT) == 0 || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+        return false;
+    out = *reinterpret_cast<const uintptr_t*>(addr);
+    return true;
+}
+
+static const std::unordered_map<std::string_view, std::unordered_set<std::string_view>> blocked_methods = {
+    {"AccountService", {"GetCredentialsHeaders", "GetDeviceAccessToken", "GetDeviceIntegrityToken", "GetDeviceIntegrityTokenYield", "MagicLogin"}},
+    {"AvatarEditorService", {"NoPromptApplyProfileConfiguration", "NoPromptCreateOutfit", "NoPromptDeleteOutfit", "NoPromptRenameOutfit", "NoPromptSaveAvatar", "NoPromptSaveAvatarThumbnailCustomization", "NoPromptSetFavorite", "NoPromptUpdateOutfit", "PerformCreateOutfitWithDescription", "PerformDeleteOutfit", "PerformRenameOutfit", "PerformSaveAvatarWithDescription", "PerformSetFavorite", "PerformUpdateOutfit", "SetAllowInventoryReadAccess"}},
+    {"BrowserService", {"EmitHybridEvent", "ExecuteJavaScript", "OpenBrowserWindow", "OpenNativeOverlay", "ReturnToJavaScript", "SendCommand"}},
+    {"CaptureService", {"CreatePostAsync", "DeleteCapture", "DeleteCapturesAsync", "DeleteVideoCapture", "DeleteVideoCaptureAsync", "GetCaptureFilePathAsync", "GetCaptureUploadDataAsync", "RetrieveCaptures", "SaveCaptureObjectToExternalStorage", "SaveCaptureToExternalStorage", "SaveCapturesToExternalStorageAsync", "SaveScreenshotCapture", "SaveVideoCaptureToExternalStorage", "UploadCaptureAndPostMoment", "UploadPostAsync"}},
+    {"ContentProvider", {"SetBaseUrl"}},
+    {"CreatorStoreService", {"PerformCreatorStorePurchase"}},
+    {"DataModel", {"Load", "OpenScreenshotsFolder", "OpenVideosFolder"}},
+    {"FileManagerService", {"ListFilesInFolderAsync", "OpenFileInWebBrowser", "OpenFolder", "RevealFileInFolder"}},
+    {"FilePickerService", {"PickFilesAsync"}},
+    {"FriendsCallingService", {"StartCall"}},
+    {"GuiService", {"OpenBrowserWindow", "OpenNativeOverlay"}},
+    {"HttpRbxApiService", {"GetAsync", "GetAsyncFullUrl", "PostAsync", "PostAsyncFullUrl", "RequestAsync", "RequestLimitedAsync"}},
+    {"HttpService", {"RequestInternal"}},
+    {"InsertService", {"GetLocalFileContents", "LoadLocalAsset"}},
+    {"LinkingService", {"OpenUrl"}},
+    {"LogService", {"ExecuteScript"}},
+    {"MarketplaceService", {"GetRobuxBalance", "GetUserSubscriptionDetailsInternalAsync", "GetUserSubscriptionPaymentHistoryAsync", "PerformBulkPurchase", "PerformCancelSubscription", "PerformPurchase", "PerformPurchaseV2", "PerformSubscriptionPurchase", "PerformSubscriptionPurchaseV2", "PerformSubscriptionPurchaseV3Async", "PerformSubscriptionPurchaseWithRobuxAsync", "PrepareCollectiblesPurchase", "PromptBulkPurchase", "PromptBundlePurchase", "PromptCancelSubscription", "PromptCollectiblesPurchase", "PromptGamePassPurchase", "PromptNativePurchase", "PromptNativePurchaseWithContext", "PromptNativePurchaseWithLocalPlayer", "PromptNativePurchaseWithLocalPlayerWithPaymentSessionId", "PromptNativePurchaseWithPaymentSessionId", "PromptPremiumPurchase", "PromptProductPurchase", "PromptPurchase", "PromptRobloxPurchase", "PromptRobloxSubscriptionPurchase", "PromptSubscriptionPurchase", "PromptThirdPartyPurchase", "PromptVIPServerPurchase", "RedeemGamePassFreeTrial"}},
+    {"MessageBusService", {"Call", "GetLast", "MakeRequest", "Publish", "PublishProtocolMethodRequest", "PublishProtocolMethodResponse", "SetRequestHandler", "Subscribe", "SubscribeToProtocolMethodRequest", "SubscribeToProtocolMethodResponse"}},
+    {"OpenCloudService", {"GetApiV1", "HttpRequestAsync", "InvokeAsync"}},
+    {"PermissionsService", {"SetPermissions"}},
+    {"PlatformCloudStorageService", {"GetUserDataAsync", "SetUserDataAsync"}},
+    {"Player", {"AddToBlockList", "UpdatePlayerBlocked"}},
+    {"Players", {"ReportAbuse", "ReportAbuseV3", "ReportAvatarAbuse", "ReportChatAbuse"}},
+    {"ScriptContext", {"AddCoreScriptLocal"}},
+    {"ScriptProfilerService", {"SaveScriptProfilingData"}},
+    {"SocialService", {"InvokeIrisInvite"}},
+    {"TextChatService", {"SendUniverseChatMessageAsync", "SendUniverseChatPresetAsync"}},
+    {"VirtualFileSystem", {"ListAsync", "ReadAsync", "WriteAsync"}},
+    {"WebViewService", {"MutateWindow", "OpenWindow", "OpenWindowV2"}},
+};
+
 static const std::unordered_set<std::string_view> blocked_funcs(blocked_func_names.begin(), blocked_func_names.end());
 
 static const std::vector<const char*> blocked_service_names = {
@@ -195,8 +241,8 @@ std::set<std::string, std::less<>> g_disabled_funcs;
 std::set<std::string, std::less<>> g_disabled_services;
 
 const char* const kDefaultDisabledFuncNames[] = {
-    "ListFilesInFolderAsync", "OpenFileInWebBrowser", "OpenFolder",
-    "RevealFileInFolder",     "SendInternalAsync",    "SendAsync",
+    "SendInternalAsync",
+    "SendAsync",
     "PromptJoinAsync",
 };
 const char* const kDefaultDisabledServiceNames[] = {
@@ -303,13 +349,85 @@ bool IsBlockedService(std::string_view name)
     std::shared_lock<std::shared_mutex> lock(g_blockListMutex);
     return g_disabled_services.find(name) == g_disabled_services.end();
 }
+bool IsKnownMethod(std::string_view name)
+{
+    return std::any_of(blocked_methods.begin(), blocked_methods.end(),
+                       [&](const auto& entry) { return entry.second.contains(name); });
+}
+bool IsHarmlessMember(std::string_view key)
+{
+    static const std::unordered_set<std::string_view> members = {
+        "ClassName", "Name", "Parent", "IsA", "GetFullName", "IsDescendantOf", "IsAncestorOf", "className", "isA",
+    };
+    return members.contains(key);
+}
+
+std::string_view InstanceClassName(lua_State* L, int idx)
+{
+    if (lua_type(L, idx) != LUA_TUSERDATA)
+        return {};
+    const char* type = luaL_typename(L, idx);
+    const void* ud = lua_touserdata(L, idx);
+    if (!ud || !type || std::strcmp(type, "Instance") != 0)
+        return {};
+    thread_local std::unordered_map<uintptr_t, std::string> names;
+    uintptr_t descriptor = 0;
+    if (!SafeReadPtr(*static_cast<const uintptr_t*>(ud) + Offsets::Instance::ClassDescriptor, descriptor) || !descriptor)
+        return {};
+    auto it = names.find(descriptor);
+    if (it == names.end())
+    {
+        char name[128] = {};
+        if (!Reflection::ReadObjectClassName(*static_cast<const uintptr_t*>(ud), name, sizeof(name)))
+            return {};
+        it = names.emplace(descriptor, name).first;
+    }
+    return it->second;
+}
+const char* BlockedOnInstance(lua_State* L, int idx, std::string_view key)
+{
+    if (IsBlockedFunction(key))
+        return "function";
+    const std::string_view cls = InstanceClassName(L, idx);
+    if (cls.empty())
+        return nullptr;
+    if (IsBlockedService(cls) && !IsHarmlessMember(key))
+        return "function";
+    const auto entry = blocked_methods.find(cls);
+    if (entry == blocked_methods.end())
+        return nullptr;
+    if (key.empty())
+        return nullptr;
+    std::string name(key);
+    name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
+    if (!entry->second.contains(name))
+        return nullptr;
+    std::shared_lock<std::shared_mutex> lock(g_blockListMutex);
+    return g_disabled_funcs.find(name) == g_disabled_funcs.end() ? "function" : nullptr;
+}
+
+void RaiseIfBlocked(lua_State* L, int idx, std::string_view key)
+{
+    if (const char* kind = BlockedOnInstance(L, idx, key))
+        luaL_error(L, "attempt to access blocked %s '%.*s'", kind, static_cast<int>(key.size()), key.data());
+}
 }
 
 namespace BlockList
 {
 const std::vector<const char*>& Functions()
 {
-    return blocked_func_names;
+    static const std::vector<const char*> all = []
+    {
+        std::vector<const char*> names = blocked_func_names;
+        std::set<std::string_view> added(names.begin(), names.end());
+        for (const auto& [service, methods] : blocked_methods)
+            for (const std::string_view method : methods)
+                if (added.insert(method).second)
+                    names.push_back(method.data());
+        return names;
+    }();
+    return all;
 }
 
 const std::vector<const char*>& Services()
@@ -319,7 +437,10 @@ const std::vector<const char*>& Services()
 
 bool IsFunctionBlocked(std::string_view name)
 {
-    return IsBlockedFunction(name);
+    if (!blocked_funcs.contains(name) && !IsKnownMethod(name))
+        return false;
+    std::shared_lock<std::shared_mutex> lock(g_blockListMutex);
+    return g_disabled_funcs.find(name) == g_disabled_funcs.end();
 }
 
 bool IsServiceBlocked(std::string_view name)
@@ -329,7 +450,7 @@ bool IsServiceBlocked(std::string_view name)
 
 void SetFunctionBlocked(std::string_view name, bool blocked)
 {
-    if (blocked_funcs.find(name) == blocked_funcs.end())
+    if (!blocked_funcs.contains(name) && !IsKnownMethod(name))
         return;
     std::unique_lock<std::shared_mutex> lock(g_blockListMutex);
     const std::string key(name);
@@ -365,11 +486,6 @@ static inline std::string_view sanitize_key_view(const char* str, size_t len, st
             scratch += str[i];
     }
     return scratch;
-}
-
-static inline bool has_hooked_c_closure()
-{
-    return Closures::HookedCClosureCount.load(std::memory_order_acquire) > 0;
 }
 
 static bool is_executor_state(lua_State* L)
@@ -521,19 +637,6 @@ static inline void sync_executor_tls_capabilities(lua_State* L)
         *tlsId = static_cast<uint64_t>(data->Identity);
         *tlsCaps = data->Capabilities;
     }
-}
-
-static bool SafeReadPtr(uintptr_t addr, uintptr_t& out)
-{
-    if (!addr || addr < 0x10000)
-        return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) != sizeof(mbi))
-        return false;
-    if ((mbi.State & MEM_COMMIT) == 0 || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
-        return false;
-    out = *reinterpret_cast<const uintptr_t*>(addr);
-    return true;
 }
 
 static uintptr_t InstancePtrFromValue(lua_State* L, int idx)
@@ -793,9 +896,84 @@ static void EnsurePreloadAsyncHooked(Closure* cl)
     }
 }
 
+static bool IsInputService(std::string_view name)
+{
+    return name == "VirtualInputManager" || name == "VirtualUser";
+}
+
+static bool HidesInputServices(lua_State* L)
+{
+    return L->userdata && L->userdata->Capabilities != Shared::MaxCapabilities;
+}
+
+static bool IsDataModel(lua_State* L, int idx)
+{
+    return InstanceClassName(L, idx) == "DataModel";
+}
+
+static std::string_view StringArg(lua_State* L, int idx)
+{
+    size_t len = 0;
+    const char* str = lua_type(L, idx) == LUA_TSTRING ? lua_tolstring(L, idx, &len) : nullptr;
+    return str ? std::string_view(str, len) : std::string_view{};
+}
+
+static void RaiseIfHiddenService(lua_State* L)
+{
+    const std::string_view key = StringArg(L, 2);
+    if (!IsInputService(key) || !HidesInputServices(L) || !IsDataModel(L, 1))
+        return;
+    lua_getfield(L, 1, "Name");
+    const char* name = lua_tostring(L, -1);
+    lua_pushfstring(L, "%s is not a valid member of DataModel \"%s\"", key.data(), name ? name : "Game");
+    lua_error(L);
+}
+static int HideInputServicesFromCall(lua_State* L)
+{
+    if (!L->namecall || !HidesInputServices(L))
+        return -1;
+    const std::string_view method(L->namecall->data, L->namecall->len);
+    const bool lookup = method == "FindService" || method == "FindFirstChild" || method == "FindFirstChildOfClass" ||
+                        method == "FindFirstChildWhichIsA";
+    const bool listing = method == "GetChildren" || method == "GetDescendants";
+    if ((!lookup && !listing) || !IsDataModel(L, 1))
+        return -1;
+    if (lookup)
+    {
+        if (!IsInputService(StringArg(L, 2)))
+            return -1;
+        lua_settop(L, 0);
+        lua_pushnil(L);
+        return 1;
+    }
+    const int results = original_namecall(L);
+    if (results != 1 || !lua_istable(L, -1))
+        return results;
+    const int list = lua_gettop(L);
+    const int count = static_cast<int>(lua_objlen(L, list));
+    int kept = 0;
+    for (int i = 1; i <= count; ++i)
+    {
+        lua_rawgeti(L, list, i);
+        if (IsInputService(InstanceClassName(L, -1)))
+            lua_pop(L, 1);
+        else if (++kept != i)
+            lua_rawseti(L, list, kept);
+        else
+            lua_pop(L, 1);
+    }
+    for (int i = kept + 1; i <= count; ++i)
+    {
+        lua_pushnil(L);
+        lua_rawseti(L, list, i);
+    }
+    return 1;
+}
+
 int index_hook(lua_State* L)
 {
     sync_executor_tls_capabilities(L);
+    RaiseIfHiddenService(L);
 
     if (!is_executor_state(L))
     {
@@ -831,16 +1009,7 @@ int index_hook(lua_State* L)
     if (key.empty())
         return original_index(L);
 
-    if (IsBlockedFunction(key))
-    {
-        luaL_error(L, "attempt to access blocked function '%.*s'", static_cast<int>(key.size()), key.data());
-        return 0;
-    }
-    if (IsBlockedService(key))
-    {
-        luaL_error(L, "attempt to access blocked service '%.*s'", static_cast<int>(key.size()), key.data());
-        return 0;
-    }
+    RaiseIfBlocked(L, 1, key);
 
     if (push_executor_method(L, key))
         return 1;
@@ -917,9 +1086,11 @@ int namecall_hook(lua_State* L)
     Closures::RestoreNamecallAtom(L);
     sync_executor_tls_capabilities(L);
     const int entryNargs = lua_gettop(L);
+    if (const int hidden = HideInputServicesFromCall(L); hidden >= 0)
+        return RecordNamecallResult(L, entryNargs, hidden);
     const bool executorState = is_executor_state(L);
 
-    if (!executorState && !has_hooked_c_closure() && Shared::HiddenGuiPtr.load(std::memory_order_acquire) == 0)
+    if (!executorState && Shared::HiddenGuiPtr.load(std::memory_order_acquire) == 0)
         return RecordNamecallResult(L, entryNargs, original_namecall(L));
 
     std::string scratch;
@@ -977,40 +1148,12 @@ int namecall_hook(lua_State* L)
         }
     }
 
-    if (!executorState && !has_hooked_c_closure())
+    if (!executorState)
         return RecordNamecallResult(L, entryNargs, original_namecall(L));
 
     if (executorState)
     {
-        if (key == "GetService" || key == "FindService")
-        {
-            if (lua_isstring(L, 2))
-            {
-                size_t serviceLen = 0;
-                const char* serviceName = lua_tolstring(L, 2, &serviceLen);
-                std::string serviceScratch;
-                const std::string_view serviceKey =
-                    serviceName ? sanitize_key_view(serviceName, serviceLen, serviceScratch) : std::string_view{};
-                if (IsBlockedService(serviceKey))
-                {
-                    luaL_error(L, "attempt to access blocked service '%.*s'", static_cast<int>(serviceKey.size()),
-                               serviceKey.data());
-                    return 0;
-                }
-            }
-        }
-
-        if (IsBlockedService(key))
-        {
-            luaL_error(L, "attempt to access blocked service '%.*s'", static_cast<int>(key.size()), key.data());
-            return 0;
-        }
-
-        if (IsBlockedFunction(key))
-        {
-            luaL_error(L, "attempt to access blocked function '%.*s'", static_cast<int>(key.size()), key.data());
-            return 0;
-        }
+        RaiseIfBlocked(L, 1, key);
 
         if (push_executor_method(L, key))
         {
@@ -1046,38 +1189,6 @@ int namecall_hook(lua_State* L)
         }
     }
 
-    if (!has_hooked_c_closure() || (Shared::RobloxState && L->global != Shared::RobloxState->global))
-        return RecordNamecallResult(L, entryNargs, original_namecall(L));
-    TString* methodName = L->namecall;
-    const int methodSlot = L->cachedslot;
-    lua_pushlightuserdata(L, const_cast<char*>(&g_NativeInstanceIndexKey));
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    lua_pushvalue(L, 1);
-    lua_pushlstring(L, key.data(), key.size());
-    const int lookupStatus = lua_pcall(L, 2, 1, 0);
-    L->namecall = methodName;
-    L->cachedslot = methodSlot;
-    if (lookupStatus != LUA_OK)
-    {
-        lua_pop(L, 1);
-        return RecordNamecallResult(L, entryNargs, original_namecall(L));
-    }
-    if (lua_isfunction(L, -1))
-    {
-        Closure* method = clvalue(luaA_toobject(L, -1));
-        bool isHooked = false;
-        {
-            std::shared_lock<std::shared_mutex> lk(Closures::HookRecordsMutex);
-            isHooked = Closures::HookRecords.contains(method);
-        }
-        if (isHooked)
-        {
-            lua_insert(L, 1);
-            luaD_callint(L, L->base, LUA_MULTRET, lua_isyieldable(L) != 0);
-            return RecordNamecallResult(L, entryNargs, Closures::finish_yieldable_call(L));
-        }
-    }
-    lua_pop(L, 1);
     return RecordNamecallResult(L, entryNargs, original_namecall(L));
 }
 
@@ -1181,20 +1292,6 @@ void initialize_hooks(lua_State* L)
         Closure* index_closure = clvalue(luaA_toobject(L, -1));
         if (original_index == nullptr)
             original_index = index_closure->c.f;
-        lua_pushlightuserdata(L, const_cast<char*>(&g_NativeInstanceIndexKey));
-        lua_rawget(L, LUA_REGISTRYINDEX);
-        if (!lua_isfunction(L, -1))
-        {
-            lua_pop(L, 1);
-            Closure* native = Closures::clone_closure(L, index_closure);
-            native->c.f = original_index;
-            Closures::push_closure(L, native);
-            lua_pushlightuserdata(L, const_cast<char*>(&g_NativeInstanceIndexKey));
-            lua_insert(L, -2);
-            lua_rawset(L, LUA_REGISTRYINDEX);
-        }
-        else
-            lua_pop(L, 1);
         index_closure->c.f = index_hook;
     }
     lua_pop(L, 1);
@@ -1222,4 +1319,56 @@ void initialize_hooks(lua_State* L)
     lua_pop(L, 1);
 
     lua_settop(L, original_top);
+}
+
+static int actor_hook(lua_State* L, lua_CFunction original, std::string_view key)
+{
+    if (!key.empty() && is_executor_state(L))
+    {
+        std::string scratch;
+        RaiseIfBlocked(L, 1, sanitize_key_view(key.data(), key.size(), scratch));
+    }
+    return original(L);
+}
+static int actor_index_hook(lua_State* L)
+{
+    size_t len = 0;
+    const char* str = lua_type(L, 2) == LUA_TSTRING ? lua_tolstring(L, 2, &len) : nullptr;
+    return actor_hook(L, original_index, str ? std::string_view(str, len) : std::string_view{});
+}
+static int actor_namecall_hook(lua_State* L)
+{
+    return actor_hook(L, original_namecall,
+                      L->namecall ? std::string_view(L->namecall->data, L->namecall->len) : std::string_view{});
+}
+
+bool InstallActorHooks(lua_State* L)
+{
+    const struct
+    {
+        const char* event;
+        lua_CFunction original, thunk;
+    } hooks[] = {{"__index", original_index, actor_index_hook}, {"__namecall", original_namecall, actor_namecall_hook}};
+
+    const int top = lua_gettop(L);
+    lua_getglobal(L, "game");
+    for (const auto& hook : hooks)
+    {
+        bool installed = false;
+        if (luaL_getmetafield(L, -1, hook.event) && lua_iscfunction(L, -1))
+        {
+            Closure* closure = clvalue(luaA_toobject(L, -1));
+            if (hook.thunk && hook.original && closure->c.f == hook.original)
+                closure->c.f = hook.thunk;
+            installed = hook.thunk && closure->c.f == hook.thunk;
+        }
+        if (!installed)
+        {
+            lua_settop(L, top);
+            return false;
+        }
+        lua_pop(L, 1);
+    }
+    lua_settop(L, top);
+    return true;
 }

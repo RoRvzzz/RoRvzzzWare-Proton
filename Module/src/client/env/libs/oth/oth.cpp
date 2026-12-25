@@ -438,6 +438,7 @@ static void dclean(lua_State* L, Closure* o)
         s_gc.unprot(L, oi->second);
 
         Closures::UnhideClosure(L, oi->second);
+        Closures::ClearClosureAlias(oi->second);
         g_oc.erase(oi);
     }
     auto hi = g_hk.find(o);
@@ -623,13 +624,10 @@ static int H_impl(lua_State* L)
     TString* snc = L->namecall;
     if (g_ph.count(L))
     {
-        int n = lua_gettop(L);
-        lua_rawcheckstack(L, n + 1);
         luaC_threadbarrier(L);
-        setclvalue(L, L->top++, oc);
-        lua_insert(L, 1);
-        lua_call(L, n, LUA_MULTRET);
-        return lua_gettop(L);
+        L->ci->func->value.p = oc;
+        L->ci->flags &= ~LUA_CALLINFO_HANDLE;
+        return oc->c.f(L);
     }
     lua_rawcheckstack(L, 2);
     lua_State* hl = lua_newthread(L);
@@ -872,6 +870,7 @@ int api_hook(lua_State* L)
     if (!g_hf)
         g_hf = H;
     Closures::HideClosure(L, oc, original);
+    Closures::SetClosureAlias(oc, original);
     original->c.f = H;
     original->c.cont = HC;
     opush(L, original);

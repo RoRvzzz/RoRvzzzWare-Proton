@@ -127,6 +127,7 @@ void EnvironmentAPI::ResetState()
 #include "client/env/libs/luaui/luaui.hpp"
 #include "client/env/libs/metatable/metatable.hpp"
 #include "client/env/libs/misc/misc.hpp"
+#include "client/env/libs/net/net.hpp"
 #include "client/env/libs/oth/oth.hpp"
 #include "client/env/libs/raknet/raknet.hpp"
 #include "client/env/libs/rconsole/rconsole.hpp"
@@ -154,6 +155,7 @@ namespace Instance = ::Instance;
 namespace LuaStateProxy = ::LuaStateProxy;
 namespace Metatable = ::Metatable;
 namespace Miscellaneous = ::Miscellaneous;
+namespace Net = ::Net;
 namespace Oth = ::Oth;
 namespace Raknet = ::Raknet;
 namespace RConsole = ::RConsole;
@@ -291,13 +293,13 @@ uintptr_t FindClientFlagStorage(const char* Name, ClientFlagKind& Kind)
 }
 namespace LuauClientFlags
 {
-static uintptr_t SaltedInterningTable = REBASE(0x872A970);
-static uintptr_t BufferCage = REBASE(0x8729B00);
+static uintptr_t SaltedInterningTable = REBASE(0x872A9C0);
+static uintptr_t BufferCage = REBASE(0x8729B30);
 static uintptr_t IsYieldableSimplify = 0;
 static uintptr_t LoadExplicitGcDisable = 0;
-static uintptr_t GcTraceUdata = REBASE(0x8729B60);
-static uintptr_t RuntimeFeedback = REBASE(0x8729B40);
-static uintptr_t GcHeapShrinkFix = REBASE(0x8729B20);
+static uintptr_t GcTraceUdata = REBASE(0x8729B90);
+static uintptr_t RuntimeFeedback = REBASE(0x8729B70);
+static uintptr_t GcHeapShrinkFix = REBASE(0x8729B50);
 }
 
 static bool ReadLuauClientFlag(uintptr_t Address, bool Fallback)
@@ -667,6 +669,7 @@ void EnvironmentAPI::initalizeEnvironment(lua_State* L)
     Closures::ResetLibraryState();
     Signals::ResetLibraryState();
     Reflection::ResetLibraryState();
+    LuaStateProxy::ResetLibraryState();
     Oth::ResetLibrary();
     Websocket::teardown();
     Shared::RobloxPcallRef = LUA_NOREF;
@@ -698,6 +701,7 @@ void EnvironmentAPI::initalizeEnvironment(lua_State* L)
         module::core::environment::Oth::register_lib(LuaState);
     if (FeatureGates::RaknetEnabled())
         module::core::environment::Raknet::register_lib(LuaState);
+    module::core::environment::Net::register_lib(LuaState);
     module::core::environment::DrawingImmediate::register_lib(LuaState);
     module::core::environment::LuaStateProxy::register_lib(LuaState);
     module::core::environment::Actor::register_lib(LuaState);
@@ -815,6 +819,9 @@ end
 Signal.Destroy = Signal.DisconnectAll
 
 getgenv().Signal = Signal
+getgenv().PsmSignal = Signal
+getgenv().VoltSignal = Signal
+getgenv().RealSignal = Signal
 getgenv().VoltSignal = Signal
 getgenv().RealSignal = Signal)LUA";
     std::string websocketScript = R"LUA(
@@ -888,7 +895,8 @@ do
 
                 if inbox then
                     for index = 1, #inbox do
-                        messages:Fire(inbox[index])
+                        local entry = inbox[index]
+                        messages:Fire(entry[1], entry[2])
                     end
                 end
 

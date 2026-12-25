@@ -1,3 +1,4 @@
+#include "client/env/libs/script/gc_pause.hpp"
 #include "client/env/libs/misc/misc.hpp"
 
 #include "client/env/env.hpp"
@@ -2784,8 +2785,7 @@ static int FindObjectReferencesImpl(lua_State* L)
         int outCount;
     } ctx{L, target, resultTable, resultIdx, 0};
 
-    const size_t oldThreshold = L->global->GCthreshold;
-    L->global->GCthreshold = SIZE_MAX;
+    GCPauseGuard gcPause(L);
 
     luaM_visitgco(L, &ctx,
                   [](void* rawCtx, lua_Page*, GCObject* obj) -> bool
@@ -2857,7 +2857,7 @@ static int FindObjectReferencesImpl(lua_State* L)
                       return false;
                   });
 
-    L->global->GCthreshold = oldThreshold;
+    gcPause.release();
     lua_pushvalue(L, resultIdx);
     return 1;
 }

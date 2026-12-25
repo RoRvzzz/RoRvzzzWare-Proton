@@ -5,8 +5,10 @@
 #include "client/env/libs/closures/closures.hpp"
 #include "client/env/libs/drawing/drawing.hpp"
 #include "client/env/libs/drawing/helpers/immediate.hpp"
+#include "client/env/libs/lua_state_proxy/lua_state_proxy.hpp"
 #include "client/env/libs/luaui/luaui.hpp"
 #include "client/env/libs/misc/misc.hpp"
+#include "client/env/libs/net/net.hpp"
 #include "client/env/libs/oth/oth.hpp"
 #include "client/env/libs/raknet/raknet.hpp"
 #include "client/env/libs/reflection/reflection.hpp"
@@ -378,29 +380,16 @@ static void DrainExecutionQueue(lua_State* L)
 
 static void RefreshInstanceSessionInfo(lua_State* L, uint64_t* outPlaceId = nullptr);
 
-int ScriptsHandler(lua_State* L)
+static void RefreshSessionUntilKnown(lua_State* L)
 {
-    lua_State* BoundExecutorThread = static_cast<lua_State*>(lua_touserdata(L, lua_upvalueindex(1)));
-    if (!BoundExecutorThread || BoundExecutorThread != Shared::ExploitThread)
-        return 0;
-
-    static ULONGLONG s_lastSessionPollMs = 0;
+    static ULONGLONG s_lastPollMs = 0;
     const ULONGLONG nowMs = GetTickCount64();
-    if (nowMs - s_lastSessionPollMs >= 2000)
-    {
-        s_lastSessionPollMs = nowMs;
-        const auto self = Instances::GetSelf();
-        if (self.username.empty() || self.placeId == 0 || self.jobId.empty())
-            RefreshInstanceSessionInfo(BoundExecutorThread, nullptr);
-    }
-
-    DrainExecutionQueue(BoundExecutorThread);
-
-    Raknet::ProcessCallbacks(BoundExecutorThread);
-
-    Yielding::RunYield();
-
-    return 0;
+    if (nowMs - s_lastPollMs < 2000)
+        return;
+    s_lastPollMs = nowMs;
+    const auto self = Instances::GetSelf();
+    if (self.username.empty() || self.placeId == 0 || self.jobId.empty())
+        RefreshInstanceSessionInfo(L, nullptr);
 }
 
 static void RestoreJobVtableSafely()
@@ -807,6 +796,7 @@ void Reset()
     Closures::ResetLibraryState();
     Signals::ResetLibraryState();
     Reflection::ResetLibraryState();
+    LuaStateProxy::ResetLibraryState();
     Actor::ResetLibraryState();
     Miscellaneous::ResetLibraryState();
     Oth::ResetLibrary();
@@ -848,6 +838,7 @@ void Reset()
         Shared::ExecutorClosures.clear();
     }
     Raknet::ResetHook(false);
+    Net::ResetLibraryState(nullptr);
 
     module::core::graphics::ui::c_ui::queue_toast("Teleport Handler", "Cleanup done");
 }
@@ -1084,6 +1075,9 @@ static bool InitializeGame()
 
 static bool ExecuteGameImpl()
 {
+    g_StepPhase.store("RefreshSessionUntilKnown", std::memory_order_release);
+    RefreshSessionUntilKnown(Shared::ExploitThread);
+
     g_StepPhase.store("DrainExecutionQueue", std::memory_order_release);
     DrainExecutionQueue(Shared::ExploitThread);
 
@@ -1095,7 +1089,7 @@ static bool ExecuteGameImpl()
     g_StepPhase.store("DrawingImmediate::Render", std::memory_order_release);
     DrawingImmediate::Render(Shared::ExploitThread);
     g_StepPhase.store("Raknet", std::memory_order_release);
-    if (FeatureGates::RaknetEnabled())
+    if (FeatureGates::RaknetEnabled() || FeatureGates::NetEnabled())
     {
         if (!Raknet::hooked)
         {

@@ -697,51 +697,23 @@ int Instance::getmodules(lua_State* L)
     luaL_trimstack(L, 0);
 
     lua_newtable(L);
-    int resultIdx = lua_gettop(L);
+    lua_pushcclosure(L, Instance::getinstances, "getinstances", 0);
+    lua_call(L, 0, 1);
     int index = 0;
-
-    lua_pushvalue(L, LUA_REGISTRYINDEX);
-    lua_pushlightuserdata(L, reinterpret_cast<void*>(Roblox::InstanceBridge::UintPtr));
-    lua_rawget(L, -2);
-
-    if (lua_istable(L, -1))
+    const int count = static_cast<int>(lua_objlen(L, 2));
+    for (int i = 1; i <= count; ++i)
     {
-        lua_pushnil(L);
-        while (lua_next(L, -2) != 0)
-        {
-            if (!lua_isnil(L, -1))
-            {
-                lua_getglobal(L, ("typeof"));
-                lua_pushvalue(L, -2);
-                if (lua_pcall(L, 1, 1, 0) == LUA_OK)
-                {
-                    bool isInst = lua_isstring(L, -1) && strcmp(lua_tostring(L, -1), ("Instance")) == 0;
-                    lua_pop(L, 1);
-
-                    if (isInst)
-                    {
-                        lua_getfield(L, -1, ("ClassName"));
-                        bool isModule = lua_isstring(L, -1) && strcmp(lua_tostring(L, -1), ("ModuleScript")) == 0;
-                        lua_pop(L, 1);
-
-                        if (isModule)
-                        {
-                            lua_pushvalue(L, -1);
-                            lua_rawseti(L, resultIdx, ++index);
-                        }
-                    }
-                }
-                else
-                {
-                    lua_pop(L, 1);
-                }
-            }
+        lua_rawgeti(L, 2, i);
+        lua_getfield(L, -1, "ClassName");
+        const char* className = lua_tostring(L, -1);
+        const bool isModule = className && strcmp(className, "ModuleScript") == 0;
+        lua_pop(L, 1);
+        if (isModule)
+            lua_rawseti(L, 1, ++index);
+        else
             lua_pop(L, 1);
-        }
     }
-
-    lua_pop(L, 2);
-    lua_settop(L, resultIdx);
+    lua_settop(L, 1);
     return 1;
 }
 

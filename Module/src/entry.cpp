@@ -62,7 +62,7 @@ LuauPatchResult LuauLoadDtc()
     if (!exe)
         return LuauPatchResult::ModuleMissing;
 
-    auto* target = reinterpret_cast<unsigned char*>(exe) + ClientOffsets::Security::LuauLoadDtcPatch;
+    auto* target = reinterpret_cast<unsigned char*>(ClientOffsets::Security::LuauLoadDtcPatch);
     const uint8_t original = *target;
     if (original == 0xEB)
         return LuauPatchResult::AlreadyApplied;
@@ -99,7 +99,6 @@ void MainThread(HMODULE hModule)
         break;
     }
 
-    Updater::StartBackgroundCheck();
     std::filesystem::path orionRoot;
     wchar_t modulePath[MAX_PATH] = {};
     if (GetModuleFileNameW(hModule, modulePath, MAX_PATH) > 0)

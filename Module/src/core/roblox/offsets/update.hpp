@@ -46,6 +46,14 @@ template <typename T> struct VMValue1
     T Storage;
 
   public:
+    VMValue1() = default;
+    VMValue1(const VMValue1&) = delete;
+    VMValue1& operator=(const VMValue1& Other)
+    {
+        operator=(Other.Get());
+        return *this;
+    }
+
     operator const T() const
     {
         return (T)((uintptr_t)Storage - (uintptr_t)this);
@@ -78,6 +86,14 @@ template <typename T> struct VMValue2
     T Storage;
 
   public:
+    VMValue2() = default;
+    VMValue2(const VMValue2&) = delete;
+    VMValue2& operator=(const VMValue2& Other)
+    {
+        operator=(Other.Get());
+        return *this;
+    }
+
     operator const T() const
     {
         return (T)((uintptr_t)this - (uintptr_t)Storage);
@@ -110,6 +126,14 @@ template <typename T> struct VMValue3
     T Storage;
 
   public:
+    VMValue3() = default;
+    VMValue3(const VMValue3&) = delete;
+    VMValue3& operator=(const VMValue3& Other)
+    {
+        operator=(Other.Get());
+        return *this;
+    }
+
     operator const T() const
     {
         return (T)((uintptr_t)this ^ (uintptr_t)Storage);
@@ -142,6 +166,14 @@ template <typename T> struct VMValue4
     T Storage;
 
   public:
+    VMValue4() = default;
+    VMValue4(const VMValue4&) = delete;
+    VMValue4& operator=(const VMValue4& Other)
+    {
+        operator=(Other.Get());
+        return *this;
+    }
+
     operator const T() const
     {
         return (T)((uintptr_t)this + (uintptr_t)Storage);

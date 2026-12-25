@@ -6,7 +6,6 @@ Roblox executor source for Linux. Runs the Windows client through Proton or Wine
 
 - `Module` - the executor DLL and its in-game menu
 - `Emulator` - replacement `RobloxPlayerBeta.dll`
-- `Injector` - standalone injector
 - `Launcher` - installs the right Roblox version, replaces the DLLs and starts the game
 
 ## Requirements

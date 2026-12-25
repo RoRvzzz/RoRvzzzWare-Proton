@@ -1,4 +1,5 @@
 #include "client/env/libs/script/script.hpp"
+#include "client/env/libs/script/gc_pause.hpp"
 
 #include "client/env/env.hpp"
 #include "client/env/libs/oth/oth.hpp"
@@ -10,6 +11,7 @@
 #include <Luau/Compiler.h>
 #include <cpr/cpr.h>
 #include <lgc.h>
+#include <lobject.h>
 #include <lstate.h>
 #include <ltable.h>
 #include <luacode.h>
@@ -645,8 +647,7 @@ int getloadedmodules(lua_State* L)
     gcCtx.seenEnvs.reserve(512);
     gcCtx.seenScripts.reserve(512);
 
-    const auto oldThreshold = L->global->GCthreshold;
-    L->global->GCthreshold = SIZE_MAX;
+    GCPauseGuard gcPause(L);
 
     luaM_visitgco(L, &gcCtx,
                   [](void* ctx, lua_Page*, GCObject* pGcObj) -> bool
@@ -752,7 +753,49 @@ int getloadedmodules(lua_State* L)
         lua_rawseti(L, -2, hi);
     }
 
-    L->global->GCthreshold = oldThreshold;
+    gcPause.release();
+
+    {
+        const int resultIdx = lua_gettop(L);
+        std::unordered_set<uintptr_t> listed;
+        listed.reserve(static_cast<size_t>(gcCtx.itemsFound) + 64);
+        for (int i = 1; i <= gcCtx.itemsFound; ++i)
+        {
+            lua_rawgeti(L, resultIdx, i);
+            if (lua_isuserdata(L, -1) && lua_objlen(L, -1) >= sizeof(uintptr_t))
+                listed.insert(*reinterpret_cast<const uintptr_t*>(lua_touserdata(L, -1)));
+            lua_pop(L, 1);
+        }
+
+        lua_getglobal(L, ("game"));
+        if (lua_isuserdata(L, -1))
+        {
+            lua_getfield(L, -1, ("GetDescendants"));
+            lua_pushvalue(L, -2);
+            if (lua_pcall(L, 1, 1, 0) == LUA_OK && lua_istable(L, -1))
+            {
+                const int count = static_cast<int>(lua_objlen(L, -1));
+                for (int i = 1; i <= count; ++i)
+                {
+                    lua_rawgeti(L, -1, i);
+                    char classBuf[64];
+                    const uintptr_t address = lua_isuserdata(L, -1) && lua_objlen(L, -1) >= sizeof(uintptr_t)
+                                                  ? *reinterpret_cast<const uintptr_t*>(lua_touserdata(L, -1))
+                                                  : 0;
+                    if (address && ReadInstanceClassName(address, classBuf, sizeof(classBuf)) &&
+                        strcmp(classBuf, ("ModuleScript")) == 0 && IsModuleScriptLoaded(address) &&
+                        (includeCore || !ScriptUnderCorePtr(address, anchors)) && listed.insert(address).second)
+                    {
+                        lua_rawseti(L, resultIdx, ++gcCtx.itemsFound);
+                        continue;
+                    }
+                    lua_pop(L, 1);
+                }
+            }
+        }
+        lua_settop(L, resultIdx);
+    }
+
     if (includeCore)
         AppendCoreScripts(L, 1, gcCtx.itemsFound);
 
@@ -810,8 +853,7 @@ __forceinline int getscripts(lua_State* L)
     } Context = {L, 0, lua_gettop(L) >= 1 && lua_toboolean(L, 1), anchors};
     lua_createtable(L, 0, 0);
     const int resultIndex = lua_gettop(L);
-    const auto ullOldThreshold = L->global->GCthreshold;
-    L->global->GCthreshold = SIZE_MAX;
+    GCPauseGuard gcPause(L);
     luaM_visitgco(L, &Context,
                   [](void* ctx, lua_Page* page, GCObject* gco) -> bool
                   {
@@ -905,7 +947,7 @@ __forceinline int getscripts(lua_State* L)
                       }
                       return true;
                   });
-    L->global->GCthreshold = ullOldThreshold;
+    gcPause.release();
 
     {
         std::unordered_set<uintptr_t> seen;
@@ -1045,28 +1087,6 @@ __forceinline int getscripts(lua_State* L)
     return 1;
 }
 
-struct GCPauseGuard
-{
-    global_State* g = nullptr;
-    size_t saved = 0;
-    explicit GCPauseGuard(lua_State* L)
-    {
-        if (L && L->global)
-        {
-            g = L->global;
-            saved = g->GCthreshold;
-            g->GCthreshold = SIZE_MAX;
-        }
-    }
-    ~GCPauseGuard()
-    {
-        if (g)
-            g->GCthreshold = saved;
-    }
-    GCPauseGuard(const GCPauseGuard&) = delete;
-    GCPauseGuard& operator=(const GCPauseGuard&) = delete;
-};
-
 inline void PushGCObjectRaw(lua_State* L, GCObject* gcObj, int tt)
 {
     lua_rawcheckstack(L, 2);
@@ -1105,82 +1125,7 @@ std::vector<GCObject*> CollectGCObjectsOfType(lua_State* L, int targetType)
     return objects;
 }
 
-static std::mutex gcPauseMutex;
-static bool gcPauseActive = false;
-static bool gcPauseSnapshotDone = false;
-static size_t gcPauseSavedThreshold = 0;
-static global_State* gcPauseGlobal = nullptr;
-static std::chrono::steady_clock::time_point gcPauseStart{};
-static std::chrono::steady_clock::time_point gcPauseDeadline{};
-static std::once_flag gcWatchdogOnce;
-static std::atomic<bool> gcWatchdogRunning{false};
-
-static void gcPauseWatchdog()
-{
-    gcWatchdogRunning.store(true);
-    for (;;)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        std::lock_guard<std::mutex> lock(gcPauseMutex);
-        if (!gcPauseActive || !gcPauseGlobal)
-            continue;
-        const auto now = std::chrono::steady_clock::now();
-        const bool expired = (gcPauseSnapshotDone && now >= gcPauseDeadline) ||
-                             (!gcPauseSnapshotDone && now >= gcPauseStart + std::chrono::milliseconds(2000));
-        if (expired)
-        {
-            if (gcPauseGlobal->GCthreshold == SIZE_MAX)
-                gcPauseGlobal->GCthreshold = gcPauseSavedThreshold;
-            gcPauseActive = false;
-            gcPauseSnapshotDone = false;
-            gcPauseGlobal = nullptr;
-        }
-    }
-}
-
-static void gcPauseBegin(global_State* g)
-{
-    try
-    {
-        std::call_once(gcWatchdogOnce, []() { std::thread(gcPauseWatchdog).detach(); });
-    }
-    catch (...)
-    {
-    }
-    std::lock_guard<std::mutex> lock(gcPauseMutex);
-    if (!gcPauseActive)
-    {
-        gcPauseSavedThreshold = g->GCthreshold;
-        gcPauseStart = std::chrono::steady_clock::now();
-        gcPauseActive = true;
-    }
-    gcPauseGlobal = g;
-    gcPauseSnapshotDone = false;
-    g->GCthreshold = SIZE_MAX;
-}
-
-static void gcPauseExtend()
-{
-    std::lock_guard<std::mutex> lock(gcPauseMutex);
-    if (!gcPauseActive)
-        return;
-    if (!gcWatchdogRunning.load())
-    {
-        if (gcPauseGlobal && gcPauseGlobal->GCthreshold == SIZE_MAX)
-            gcPauseGlobal->GCthreshold = gcPauseSavedThreshold;
-        gcPauseActive = false;
-        gcPauseSnapshotDone = false;
-        gcPauseGlobal = nullptr;
-        return;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    auto deadline = now + std::chrono::milliseconds(150);
-    const auto cap = gcPauseStart + std::chrono::milliseconds(1000);
-    if (deadline > cap)
-        deadline = cap;
-    gcPauseDeadline = deadline;
-    gcPauseSnapshotDone = true;
-}
+static constexpr int kGetgcGraceMs = 150;
 
 void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
 {
@@ -1558,7 +1503,7 @@ void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
 
     auto GCContext = GCOContext{L, includeTables, 0, nullptr, 1, liveFirst, &liveSet};
 
-    gcPauseBegin(L->global);
+    GCPauseGuard gcPause(L, kGetgcGraceMs);
 
     std::unordered_set<GCObject*> seen;
     GCContext.seen = &seen;
@@ -1608,8 +1553,6 @@ void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
                 break;
         }
     }
-
-    gcPauseExtend();
 }
 
 int getgc(lua_State* L)
@@ -1998,7 +1941,7 @@ int getscriptclosure(lua_State* L)
         return 1;
     }
 
-    const uint64_t magic = *reinterpret_cast<const uint64_t*>(REBASE(0x6BC2388));
+    const uint64_t magic = *reinterpret_cast<const uint64_t*>(REBASE(0x6BC23F0));
     std::string payload;
     payload.resize(sizeof(magic) + decoded.size());
     std::memcpy(payload.data(), &magic, sizeof(magic));
@@ -2178,8 +2121,7 @@ int getallthreads(lua_State* L)
     if (!g)
         return 1;
 
-    const auto oldGCThreshold = g->GCthreshold;
-    g->GCthreshold = SIZE_MAX;
+    GCPauseGuard gcPause(L);
 
     for (lua_Page* page = g->allgcopages; page; page = luaM_getnextpage(page))
     {
@@ -2208,8 +2150,6 @@ int getallthreads(lua_State* L)
             lua_rawseti(L, resultIdx, index);
         }
     }
-
-    g->GCthreshold = oldGCThreshold;
 
     return 1;
 }
@@ -3010,6 +2950,10 @@ inline int filtergc(lua_State* L)
         int wantConstantCount = 0;
         bool hasIsVariadic = false, wantVariadic = false;
         int scriptIdx = 0, constantsIdx = 0, upvaluesIdx = 0;
+        int environmentIdx = 0;
+        bool hasStartLine = false;
+        int wantStartLine = 0;
+        const char* requiredSource = nullptr;
         const char* requiredHash = nullptr;
         bool hasHash = false;
 
@@ -3088,6 +3032,26 @@ inline int filtergc(lua_State* L)
             lua_getfield(L, filterOptions, "Script");
             if (!lua_isnil(L, -1))
                 scriptIdx = lua_gettop(L);
+            else
+                lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "Environment");
+            if (lua_istable(L, -1))
+                environmentIdx = lua_gettop(L);
+            else
+                lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "StartLine");
+            if (lua_isnumber(L, -1))
+            {
+                hasStartLine = true;
+                wantStartLine = static_cast<int>(lua_tointeger(L, -1));
+            }
+            lua_pop(L, 1);
+
+            lua_getfield(L, filterOptions, "Source");
+            if (lua_isstring(L, -1))
+                requiredSource = lua_tostring(L, -1);
             else
                 lua_pop(L, 1);
 
@@ -3188,6 +3152,35 @@ inline int filtergc(lua_State* L)
                     protoHashCache.emplace(proto, hash);
                 }
                 passed = requiredHash && hash == requiredHash;
+            }
+
+            if (passed && (hasStartLine || requiredSource))
+            {
+                int line = -1;
+                char shortBuf[64];
+                const char* sourceName = "[C]";
+                if (!isCClosure && currentClosure->l.p)
+                {
+                    const Proto* p = currentClosure->l.p;
+                    line = p->linedefined;
+                    if (p->source)
+                        sourceName = luaO_chunkid(shortBuf, sizeof(shortBuf), getstr(p->source), p->source->len);
+                    else
+                        sourceName = "";
+                }
+                if (hasStartLine && line != wantStartLine)
+                    passed = false;
+                if (passed && requiredSource && std::strcmp(sourceName, requiredSource) != 0)
+                    passed = false;
+            }
+
+            if (passed && environmentIdx)
+            {
+                PushGCObjectRaw(L, gcObj, LUA_TFUNCTION);
+                const int funcIdx = lua_gettop(L);
+                lua_getfenv(L, funcIdx);
+                passed = FilterGCUtils::lua_equal_tuff(L, -1, environmentIdx);
+                lua_pop(L, 2);
             }
 
             if (passed && constantsIdx)

@@ -329,7 +329,6 @@ struct Proto {
     struct Proto** p;
     PROTO_LINEINFO_ENC<uint8_t*> lineinfo;
     uint32_t execcount;
-    char gap_1[0x4];
     PROTO_ABSLINEINFO_ENC<int*> abslineinfo;
     GCObject* gclist;
     PROTO_DEBUGNAME_ENC<TString*> debugname;
@@ -337,7 +336,6 @@ struct Proto {
     Instruction* code;
     const Instruction* codeentry;
     uint8_t execflags;
-    char gap_0[0x7];
     PROTO_SOURCE_ENC<TString*> source;
     PROTO_USERDATA_ENC<uint64_t*> userdata;
     PROTO_LOCVARS_ENC<struct LocVar*> locvars;
@@ -406,7 +404,7 @@ struct UpVal {
                 UpVal* prev;
                 UpVal* next;
                 UpVal* threadnext;
-            } open;
+        } open;
             TValue value;
         };
     } u;
@@ -420,7 +418,6 @@ struct Closure {
     uint8_t preload;
     uint8_t isC;
     uint8_t nupvalues;
-    char gap_0[0x1];
     GCObject* gclist;
     LuaTable* env;
     union {

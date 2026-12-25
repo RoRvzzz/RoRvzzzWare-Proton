@@ -10,6 +10,7 @@ extern lua_CFunction original_namecall;
 #include <vector>
 
 void initialize_hooks(lua_State* L);
+bool InstallActorHooks(lua_State* L);
 bool IsInstanceNamecallFunction(lua_CFunction function);
 bool IsInstanceMetamethodFunction(lua_CFunction function);
 void EnsureExtraIndexHook(lua_State* L, int udIndex);

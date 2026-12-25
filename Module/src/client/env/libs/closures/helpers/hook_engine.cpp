@@ -33,18 +33,6 @@ namespace Closures
 int funcnameinc = 0;
 std::unordered_map<Closure*, HookRecord> HookRecords;
 std::shared_mutex HookRecordsMutex;
-std::atomic<int> HookedCClosureCount{0};
-
-static void SyncHookedCClosureCountLocked()
-{
-    int count = 0;
-    for (const auto& entry : HookRecords)
-    {
-        if (entry.first && entry.first->isC)
-            ++count;
-    }
-    HookedCClosureCount.store(count, std::memory_order_release);
-}
 std::unordered_map<Proto*, int> HookProtoRecords;
 std::unordered_map<Proto*, ProtoHookBackup> HookedProtos;
 std::unordered_map<Proto*, Proto*> ClonedProtoOrigins;
@@ -119,12 +107,14 @@ inline std::unordered_map<Closure*, int> HiddenClosureRefs;
 
 inline std::unordered_map<Closure*, void*> HiddenClosureOrigEnvs;
 
+static std::unordered_map<Closure*, Closure*> ClosureAliases;
+
 void ResetLibraryState()
 {
     {
         std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
         HookRecords.clear();
-        HookedCClosureCount.store(0, std::memory_order_release);
+        ClosureAliases.clear();
     }
     {
         std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
@@ -647,7 +637,6 @@ Closure* clone_closure(lua_State* L, Closure* source)
         {
             std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
             HookRecords[clone] = snapshot;
-            SyncHookedCClosureCountLocked();
         }
         lua_pop(L, 1);
     }
@@ -696,9 +685,29 @@ static void copy_closure_body(lua_State* L, Closure* target, Closure* source)
     }
 }
 
+void SetClosureAlias(Closure* copy, Closure* original)
+{
+    std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+    const auto known = ClosureAliases.find(original);
+    ClosureAliases[copy] = known != ClosureAliases.end() ? known->second : original;
+}
+
+void ClearClosureAlias(Closure* copy)
+{
+    std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+    ClosureAliases.erase(copy);
+}
+
+static Closure* RecordOwner(Closure* closure)
+{
+    std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+    const auto alias = ClosureAliases.find(closure);
+    return alias != ClosureAliases.end() ? alias->second : closure;
+}
+
 static inline int call_hook_body(lua_State* L, int reference)
 {
-    Closure* current = curr_func(L);
+    Closure* current = RecordOwner(curr_func(L));
     auto record = HookRecords.find(current);
     const bool namecall = record != HookRecords.end() && record->second.OriginalClosure &&
                           record->second.OriginalClosure->isC &&
@@ -721,7 +730,16 @@ void SetPreserveFrameIdentity(Closure* target, bool value)
         it->second.PreserveFrameIdentity = value;
 }
 
-static bool TryForwardBadInstanceMetamethodCall(lua_State* L, Closure* current, int& outRes)
+static bool NearStackLimit(lua_State* L)
+{
+    constexpr int spareCCalls = 16;
+    constexpr int spareFrames = 64;
+    constexpr int spareSlots = 16;
+    return L->nCcalls + spareCCalls >= LUAI_MAXCCALLS || (L->ci - L->base_ci) + spareFrames >= LUAI_MAXCALLS ||
+           (L->top - L->base) + spareSlots >= LUAI_MAXCSTACK;
+}
+
+static bool TryForwardInstanceMetamethodCall(lua_State* L, Closure* current, int& outRes)
 {
     int originalRef = LUA_NOREF;
     bool isNamecall = false;
@@ -739,7 +757,7 @@ static bool TryForwardBadInstanceMetamethodCall(lua_State* L, Closure* current, 
     const char* tn = nargs >= 1 ? luaL_typename(L, 1) : nullptr;
     const bool badSelf = nargs < 1 || !tn || std::strcmp(tn, ("Instance")) != 0;
     const bool badKey = isNamecall ? (L->namecall == nullptr) : (nargs < 2 || lua_type(L, 2) != LUA_TSTRING);
-    if (!badSelf && !badKey)
+    if (!badSelf && !badKey && !NearStackLimit(L))
         return false;
 
     lua_getref(L, originalRef);
@@ -757,9 +775,10 @@ inline int NewCClosureDispatcher(lua_State* L)
 {
     Closure* current = curr_func(L);
     int fwdRes = 0;
-    if (TryForwardBadInstanceMetamethodCall(L, current, fwdRes))
+    if (TryForwardInstanceMetamethodCall(L, current, fwdRes))
         return fwdRes;
 
+    current = RecordOwner(current);
     int fnRef = LUA_NOREF;
     {
         std::shared_lock<std::shared_mutex> lk(NewCClosureMutex);
@@ -779,9 +798,10 @@ inline int HookCDispatcher(lua_State* L)
 {
     Closure* current = curr_func(L);
     int fwdRes = 0;
-    if (TryForwardBadInstanceMetamethodCall(L, current, fwdRes))
+    if (TryForwardInstanceMetamethodCall(L, current, fwdRes))
         return fwdRes;
 
+    current = RecordOwner(current);
     int hookRef = LUA_NOREF;
     {
         std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
@@ -941,7 +961,7 @@ static int ProtectedMetamethodTrampoline(lua_State* L)
         lua_error(L);
     }
 
-    return lua_gettop(L);
+    return finish_yieldable_call(L);
 }
 
 static int PushOldTrampoline(lua_State* L, int oldIdx)
@@ -1019,7 +1039,6 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
     {
         std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
         recordPtr = &HookRecords[target];
-        SyncHookedCClosureCountLocked();
     }
     HookRecord& record = *recordPtr;
     if (target->isC && IsInstanceMetamethodFunction(target->c.f))
@@ -1118,7 +1137,6 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
             {
                 std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
                 HookRecords.erase(target);
-                SyncHookedCClosureCountLocked();
             }
             {
                 std::unique_lock<std::shared_mutex> lk(Shared::ExecutorClosuresMutex);
@@ -1477,7 +1495,6 @@ int restorefunction(lua_State* L)
     {
         std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
         HookRecords.erase(HookRecords.find(target));
-        SyncHookedCClosureCountLocked();
     }
 
     lua_pushboolean(L, true);
@@ -1942,11 +1959,12 @@ static int debug_info_wrapper(lua_State* L)
             int fakeResCount = 0;
             if (OrigDebugInfoFn)
             {
-                lua_pushvalue(L, -2);
-                lua_pushvalue(L, -2);
-                const int before = lua_gettop(L) - 2;
-                fakeResCount = OrigDebugInfoFn(L);
-                const int fakeBase = before + 1;
+                const int fakeBase = lua_gettop(L) + 1;
+                lua_pushcclosure(L, OrigDebugInfoFn, "info", 0);
+                lua_pushvalue(L, -3);
+                lua_pushvalue(L, -3);
+                lua_call(L, 2, LUA_MULTRET);
+                fakeResCount = lua_gettop(L) - fakeBase + 1;
                 if (fakeResCount == results)
                 {
                     for (int k = 0; k < results; ++k)

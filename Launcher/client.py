@@ -17,9 +17,9 @@ PROJECT_DIR = LAUNCHER_DIR.parent
 SCRIPTS_DIR = LAUNCHER_DIR / "scripts"
 OFFSETS = PROJECT_DIR / "Module/src/core/roblox/offsets/client.hpp"
 EMULATOR_DLL = PROJECT_DIR / "dist/emulator/RobloxPlayerBeta.dll"
-MODULE_DLL = PROJECT_DIR / "dist/injector/Module.dll"
+MODULE_DLL = PROJECT_DIR / "dist/module/Module.dll"
 SOURCE_DIRS = ("Module/src", "Module/third_party", "Emulator/src", "Emulator/include",
-               "Emulator/assets", "Emulator/res", "Injector/src")
+               "Emulator/assets", "Emulator/res")
 
 CLIENT_ROOT = Path.home() / "RobloxClient"
 DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")

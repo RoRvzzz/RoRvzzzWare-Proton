@@ -24,6 +24,8 @@ enum class Kind : int
     Triangle,
     Quad,
     Image,
+    Font,
+    Shader,
     Invalid
 };
 
@@ -74,6 +76,24 @@ struct Object
     int texW = 0;
     int texH = 0;
     bool texDirty = false;
+
+    std::string fontData;
+    float fontPixelSize = 24.0f;
+    ImFont* drawingFont = nullptr;
+    bool fontDirty = false;
+
+    std::string shaderVertex;
+    std::string shaderPixel;
+    std::vector<uint8_t> shaderVS;
+    std::vector<uint8_t> shaderPS;
+    bool shaderCompiled = false;
+    void* shaderVSObject = nullptr;
+    void* shaderPSObject = nullptr;
+    void* shaderCBObject = nullptr;
+    bool shaderHasRect = false;
+    float shaderPosX = 0.0f, shaderPosY = 0.0f;
+    float shaderSizeX = 0.0f, shaderSizeY = 0.0f;
+    std::uint64_t fontSourceId = 0;
 };
 
 using ObjectRef = std::shared_ptr<Object>;
@@ -124,6 +144,7 @@ void ClearAll();
 void DrainPendingImages();
 void PushPendingImage(std::uint64_t id, std::string bytes);
 void RenderAll(ImDrawList* dl);
+void RenderShaders(void* device, void* context, int width, int height, float time);
 
 int L_New(lua_State* L);
 int L_Destroy(lua_State* L);

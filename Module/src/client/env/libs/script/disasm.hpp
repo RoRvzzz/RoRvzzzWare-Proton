@@ -1,6 +1,6 @@
 #pragma once
 
-#include <lua.h>
+#include <lstate.h>
 
 namespace Script
 {

@@ -15,6 +15,7 @@
 #include "renderer/anti_afk.hpp"
 #include "renderer/graphics.hpp"
 #include "renderer/ui/script_check.hpp"
+#include "renderer/ui/platform_logo.hpp"
 
 #include <Windows.h>
 
@@ -652,6 +653,7 @@ void module::core::graphics::ui::c_ui::flush_toasts()
         ImGuiToast entry(ImGuiToastType_Info, 5000);
         entry.set_title("%s", toast.title.c_str());
         entry.set_content("%s", toast.content.c_str());
+        ImGui::notification_logo = &draw_platform_logo;
         ImGui::InsertNotification(entry);
     }
 }
@@ -3295,6 +3297,30 @@ float action_btn_width(const char* label, float scale)
                    11.0f * scale);
 }
 
+void rejoin_current_server()
+{
+    static const char* kRejoinLua = R"LUA(
+local TeleportService = game:GetService("TeleportService")
+local Players = game:GetService("Players")
+local player = Players.LocalPlayer
+local fellBack = false
+local function anyServer()
+    if fellBack then return end
+    fellBack = true
+    TeleportService:Teleport(game.PlaceId, player)
+end
+TeleportService.TeleportInitFailed:Connect(function(who)
+    if who == player then task.delay(1, anyServer) end
+end)
+if #Players:GetPlayers() <= 1 or game.JobId == "" then
+    anyServer()
+elseif not pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, game.JobId, player) then
+    anyServer()
+end
+)LUA";
+    Instances::DispatchScript(kRejoinLua, Instances::DispatchMode::Current);
+}
+
 bool action_btn(const char* id, int icon, const char* label, float w, float h, float scale, const char* tip = nullptr,
                 bool enabled = true)
 {
@@ -3515,28 +3541,7 @@ void module::core::graphics::ui::c_ui::draw()
             const float logo_sz = 24.0f * scale;
             const float logo_x = origin.x + 12.0f * scale;
             const float logo_y = mid_y - logo_sz * 0.5f;
-            {
-                auto pt = [&](float sx, float sy)
-                { return ImVec2(logo_x + (sx / 64.0f) * logo_sz, logo_y + (sy / 64.0f) * logo_sz); };
-                const ImVec2 bot_left_arm[] = {pt(6.49f, 26.67f), pt(24.32f, 31.61f), pt(22.66f, 37.62f),
-                                               pt(4.82f, 32.68f)};
-                const ImVec2 bot_right_arm[] = {pt(38.42f, 35.51f), pt(56.60f, 40.54f), pt(54.93f, 46.56f),
-                                                pt(36.75f, 41.53f)};
-                const ImVec2 bot_base[] = {pt(4.82f, 32.68f),  pt(54.93f, 46.56f), pt(51.18f, 60.13f),
-                                           pt(46.26f, 62.92f), pt(3.86f, 51.18f),  pt(1.07f, 46.26f)};
-                const ImVec2 top_left_arm[] = {pt(9.07f, 17.44f), pt(27.25f, 22.47f), pt(25.19f, 28.48f),
-                                               pt(7.35f, 23.54f)};
-                const ImVec2 top_right_arm[] = {pt(41.34f, 26.38f), pt(59.18f, 31.32f), pt(57.47f, 37.41f),
-                                                pt(39.29f, 32.38f)};
-                const ImVec2 top_base[] = {pt(12.80f, 3.86f),  pt(17.73f, 1.07f),  pt(60.13f, 12.80f),
-                                           pt(62.92f, 17.73f), pt(59.18f, 31.32f), pt(9.07f, 17.44f)};
-                dl->AddConvexPolyFilled(bot_left_arm, IM_ARRAYSIZE(bot_left_arm), kTextPrimary);
-                dl->AddConvexPolyFilled(bot_right_arm, IM_ARRAYSIZE(bot_right_arm), kTextPrimary);
-                dl->AddConvexPolyFilled(bot_base, IM_ARRAYSIZE(bot_base), kTextPrimary);
-                dl->AddConvexPolyFilled(top_left_arm, IM_ARRAYSIZE(top_left_arm), kTextPrimary);
-                dl->AddConvexPolyFilled(top_right_arm, IM_ARRAYSIZE(top_right_arm), kTextPrimary);
-                dl->AddConvexPolyFilled(top_base, IM_ARRAYSIZE(top_base), kTextPrimary);
-            }
+            draw_platform_logo(dl, ImVec2(logo_x, logo_y), logo_sz, 1.0f);
 
             ImFont* brand = brand_font();
             const float brand_sz = 20.0f * scale;
@@ -4583,10 +4588,7 @@ void module::core::graphics::ui::c_ui::draw()
                                 SetCursorScreenPos(ImVec2(sx, sb_y));
                                 if (browser_button("##srv_rejoin", "Rejoin", rej_w, sb_h, true))
                                 {
-                                    Instances::DispatchScript(
-                                        "game:GetService('TeleportService'):TeleportToPlaceInstance("
-                                        "game.PlaceId, game.JobId)",
-                                        Instances::DispatchMode::Current);
+                                    rejoin_current_server();
                                     queue_toast("Server", "Rejoining current server...");
                                 }
                             }
@@ -6511,9 +6513,7 @@ void module::core::graphics::ui::c_ui::draw()
                         if (armed)
                         {
                             rejoin_armed_until = {};
-                            Instances::DispatchScript("game:GetService('TeleportService'):TeleportToPlaceInstance("
-                                                      "game.PlaceId, game.JobId)",
-                                                      Instances::DispatchMode::Current);
+                            rejoin_current_server();
                             queue_toast("Server", "Rejoining current server...");
                         }
                         else

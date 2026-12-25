@@ -206,6 +206,7 @@ namespace ImGui
 {
 	NOTIFY_INLINE std::vector<ImGuiToast> notifications;
 	NOTIFY_INLINE std::vector<ImDrawList*> notification_draw_lists;
+	NOTIFY_INLINE void (*notification_logo)(ImDrawList* list, ImVec2 pos, float size, float alpha) = nullptr;
 
 	NOTIFY_INLINE bool IsNotificationDrawList(ImDrawList* list)
 	{
@@ -260,7 +261,8 @@ namespace ImGui
 		const float pad_bottom = base * 0.78f;
 		const float dot_r = base * 0.20f;
 		const float dot_gap = base * 0.52f;
-		const float text_x_off = pad_x + dot_r * 2.0f + dot_gap;
+		const float logo_sz = base * 1.95f;
+		const float text_x_off = notification_logo ? pad_x + logo_sz + base * 0.70f : pad_x + dot_r * 2.0f + dot_gap;
 		const float inner_w = card_w - text_x_off - pad_x;
 		const float row_h = title_sz * 1.25f;
 		const float content_gap = base * 0.30f;
@@ -327,9 +329,18 @@ namespace ImGui
 				break;
 			}
 
-			const ImVec2 dot_pos(card_x + pad_x + dot_r, card_y + pad_top + row_h * 0.5f);
-			dl->AddCircleFilled(dot_pos, dot_r * 1.7f, ToastAlpha(dot_color, opacity * 0.16f), 20);
-			dl->AddCircleFilled(dot_pos, dot_r, ToastAlpha(dot_color, opacity), 20);
+			if (notification_logo)
+			{
+				const float text_h = row_h + (has_content ? content_gap + content_size.y : 0.0f);
+				const float logo_y = card_y + pad_top + ((text_h < logo_sz * 1.4f ? text_h : logo_sz * 1.4f) - logo_sz) * 0.5f;
+				notification_logo(dl, ImVec2(card_x + pad_x, logo_y), logo_sz, opacity);
+			}
+			else
+			{
+				const ImVec2 dot_pos(card_x + pad_x + dot_r, card_y + pad_top + row_h * 0.5f);
+				dl->AddCircleFilled(dot_pos, dot_r * 1.7f, ToastAlpha(dot_color, opacity * 0.16f), 20);
+				dl->AddCircleFilled(dot_pos, dot_r, ToastAlpha(dot_color, opacity), 20);
+			}
 
 			if (title && title[0])
 			{

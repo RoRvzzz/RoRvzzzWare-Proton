@@ -18,7 +18,6 @@ struct stringtable {
     TString** hash;
     uint32_t nuse;
     uint8_t hashshift;
-    char gap_0[0x3];
     uint32_t saltadd;
 };
 
@@ -133,7 +132,6 @@ struct lua_ExecutionCallbacks
         size_t* count
     );
     Proto* (*inlinefunction)(lua_State* L, Closure* caller, Closure* target, uint32_t pc);
-
     void (*examinefunction)(lua_State* L, Proto* proto);
     void (*commitfunctions)(lua_State* L);
 };
@@ -161,7 +159,6 @@ struct global_State {
     uint8_t gcdisabled;
     uint8_t gcstate;
     uint8_t currentwhite;
-    char gap_0[0x5];
     GCObject* gray;
     GCObject* weak;
     GCObject* grayagain;
@@ -171,7 +168,6 @@ struct global_State {
     int gcgoal;
     int gcstepmul;
     int gcstepsize;
-    char gap_1[0x4];
     struct lua_Page* sweepgcopage;
     struct lua_Page* freegcopages[LUA_SIZECLASSES];
     struct lua_Page* allgcopages;
@@ -213,7 +209,6 @@ struct global_State {
     struct Closure* builtinXpcall;
     uint64_t ptrenckeynew[8];
     bool ptrencactive;
-    char gap_3[0x7];
     struct GCStats gcstats;
     uint32_t lastprotoid;
     uint32_t lastclassid;
@@ -228,7 +223,6 @@ struct lua_State {
     uint8_t activememcat;
     bool singlestep;
     bool isactive;
-    char gap_0[0x1];
     UpVal* openupval;
     struct RobloxExtraSpace* userdata;
     StkId top;
@@ -282,3 +276,5 @@ union GCObject
 
 LUAI_FUNC lua_State* luaE_newthread(lua_State* L);
 LUAI_FUNC void luaE_freethread(lua_State* L, lua_State* L1, struct lua_Page* page);
+
+#include "client_abi_checks.h"

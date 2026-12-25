@@ -102,7 +102,6 @@ struct HiddenLevel
 extern int funcnameinc;
 extern std::unordered_map<Closure*, HookRecord> HookRecords;
 extern std::shared_mutex HookRecordsMutex;
-extern std::atomic<int> HookedCClosureCount;
 extern std::unordered_map<Proto*, int> HookProtoRecords;
 extern std::unordered_map<Proto*, ProtoHookBackup> HookedProtos;
 extern std::unordered_map<Proto*, Proto*> ClonedProtoOrigins;
@@ -143,6 +142,8 @@ void push_clone(lua_State* L, Closure* source);
 int HookLuaDispatcher(lua_State* L);
 
 void ensure_debug_info_hook(lua_State* L);
+void SetClosureAlias(Closure* copy, Closure* original);
+void ClearClosureAlias(Closure* copy);
 
 Closure* loadstring_inner_closure(Closure* fn);
 void ensure_debug_traceback_hook(lua_State* L);

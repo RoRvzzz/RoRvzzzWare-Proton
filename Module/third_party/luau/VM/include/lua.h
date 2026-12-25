@@ -8,21 +8,15 @@
 #include "luaconf.h"
 
 struct RobloxExtraSpace {
-    RobloxExtraSpace* next;
-    void* _container;
-    RobloxExtraSpace* prev;
+    char gap_0[0x18];
     std::shared_ptr<void> shared;
-    char gap_0[0x20];
+    char gap_1[0x20];
     std::weak_ptr<uintptr_t> Actor;
     uint32_t Identity;
-    uint32_t identity_pad;
-    uint64_t identity_assetId;
-    void* scriptContext;
-    std::weak_ptr<void> InstanceDefiningCapabilities;
+    char gap_3[0x24];
     uint64_t Capabilities;
-    char gap_1[0x8];
+    char gap_4[0x8];
     std::weak_ptr<uintptr_t> Script;
-    char gap_2[0x18];
 };
 
 #define LUA_MULTRET (-1)

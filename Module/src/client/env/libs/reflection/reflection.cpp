@@ -1,3 +1,4 @@
+#include "client/env/libs/script/gc_pause.hpp"
 #include "client/env/libs/reflection/reflection.hpp"
 
 #include "client/env/env.hpp"
@@ -150,6 +151,29 @@ static const char* decode_interned_name(uintptr_t namePtr)
     if (direct[0] >= 0x20 && direct[0] <= 0x7E)
         return direct;
     return nullptr;
+}
+
+bool ReadObjectClassName(uintptr_t instance, char* out, size_t outSize) noexcept
+{
+    if (!instance || !out || outSize < 2 || !can_read(instance + Offsets::Instance::ClassDescriptor, sizeof(uintptr_t)))
+        return false;
+
+    const uintptr_t classDescriptor = seh_read_ptr(instance + Offsets::Instance::ClassDescriptor);
+    if (!classDescriptor || !can_read(classDescriptor + Offsets::Instance::ClassName, sizeof(uintptr_t)))
+        return false;
+
+    const uintptr_t namePtr = seh_read_ptr(classDescriptor + Offsets::Instance::ClassName);
+    const char* name = decode_interned_name(namePtr);
+    if (!name)
+        name = decode_interned_name(classDescriptor + Offsets::Instance::ClassName);
+    if (!name)
+        return false;
+
+    const size_t len = std::strlen(name);
+    if (len == 0 || len >= outSize)
+        return false;
+    std::memcpy(out, name, len + 1);
+    return true;
 }
 
 const char* get_property_name(uintptr_t prop)
@@ -1744,8 +1768,7 @@ int getreferencedby(lua_State* L)
         int count;
     } ctx{L, targetPtr, resultIdx, 0};
 
-    auto oldThreshold = L->global->GCthreshold;
-    L->global->GCthreshold = SIZE_MAX;
+    GCPauseGuard gcPause(L);
 
     luaM_visitgco(L, &ctx,
                   [](void* rawCtx, lua_Page*, GCObject* gco) -> bool
@@ -1805,7 +1828,7 @@ int getreferencedby(lua_State* L)
                       return false;
                   });
 
-    L->global->GCthreshold = oldThreshold;
+    gcPause.release();
     return 1;
 }
 
