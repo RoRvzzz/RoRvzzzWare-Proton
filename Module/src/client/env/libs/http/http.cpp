@@ -2,6 +2,8 @@
 
 #include "client/env/libs/http/helpers/gzip.hpp"
 
+#include <winhttp.h>
+
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -53,8 +55,35 @@ std::unique_ptr<httplib::Client> AcquireHttpClient(const std::string& scheme_hos
     cli->set_write_timeout(15, 0);
     cli->set_decompress(false);
     if (isHttps)
-        cli->enable_server_certificate_verification(false);
+    {
+        cli->enable_server_certificate_verification(true);
+        cli->enable_windows_certificate_verification(false);
+    }
     return cli;
+}
+
+bool WindowsTrustsHost(const std::string& host, int port)
+{
+    const std::wstring wide(host.begin(), host.end());
+    bool trusted = false;
+    if (HINTERNET session = WinHttpOpen(L"Roblox/WinInet", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                                        WINHTTP_NO_PROXY_BYPASS, 0))
+    {
+        WinHttpSetTimeouts(session, 3000, 3000, 5000, 5000);
+        if (HINTERNET client = WinHttpConnect(session, wide.c_str(), static_cast<INTERNET_PORT>(port), 0))
+        {
+            if (HINTERNET request = WinHttpOpenRequest(client, L"HEAD", L"/", nullptr, WINHTTP_NO_REFERER,
+                                                       WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE))
+            {
+                trusted = WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0,
+                                             0) != FALSE;
+                WinHttpCloseHandle(request);
+            }
+            WinHttpCloseHandle(client);
+        }
+        WinHttpCloseHandle(session);
+    }
+    return trusted;
 }
 
 void ReleaseHttpClient(const std::string& scheme_host, std::unique_ptr<httplib::Client> cli)
@@ -164,6 +193,26 @@ std::string module::core::environment::c_http::get_hwid()
     return cached;
 }
 
+static std::string RequestIdentity(const std::string& url)
+{
+    using module::core::environment::c_http;
+    const std::string hwid = c_http::get_hwid();
+    if (IsLuarmorUrl(url))
+        return hwid;
+    std::string host = c_http::parse_url(url).host;
+    std::transform(host.begin(), host.end(), host.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string material = hwid + "|" + host;
+    uint8_t digest[32]{};
+    if (!BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(material.data()),
+                                   static_cast<ULONG>(material.size()), digest, sizeof(digest))))
+        return std::string(64, '0');
+    std::string result(64, '\0');
+    for (size_t i = 0; i < sizeof(digest); i++)
+        std::snprintf(&result[i * 2], 3, "%02x", digest[i]);
+    return result;
+}
+
 module::core::environment::parsed_url_t module::core::environment::c_http::parse_url(const std::string& url)
 {
     parsed_url_t p{};
@@ -270,6 +319,13 @@ module::core::environment::http_result_t module::core::environment::c_http::do_r
         if (!res && reused)
         {
             cli.reset();
+            bool freshReused = false;
+            cli = AcquireHttpClient(scheme_host, isHttps, freshReused);
+            res = sendOnce(*cli);
+        }
+
+        if (!res && res.error() == httplib::Error::SSLServerVerification && WindowsTrustsHost(p.host, p.port))
+        {
             bool freshReused = false;
             cli = AcquireHttpClient(scheme_host, isHttps, freshReused);
             res = sendOnce(*cli);
@@ -558,7 +614,7 @@ inline int module::core::environment::c_http::http_get(lua_State* L)
     std::string place_id;
     read_game_ids(L, game_id, place_id);
 
-    std::string hwid = get_hwid();
+    std::string hwid = RequestIdentity(url);
 
     using Json = nlohmann::json;
     httplib::Headers headers;
@@ -718,7 +774,7 @@ inline int module::core::environment::c_http::request(lua_State* L)
     std::string place_id;
     read_game_ids(L, game_id, place_id);
 
-    std::string hwid = get_hwid();
+    std::string hwid = RequestIdentity(url);
 
     nlohmann::json session_id_json;
     session_id_json[("GameId")] = game_id;
@@ -904,7 +960,7 @@ inline int module::core::environment::c_http::http_post(lua_State* L)
     std::string place_id;
     read_game_ids(L, game_id, place_id);
 
-    std::string hwid = get_hwid();
+    std::string hwid = RequestIdentity(url);
 
     using Json = nlohmann::json;
     httplib::Headers headers;

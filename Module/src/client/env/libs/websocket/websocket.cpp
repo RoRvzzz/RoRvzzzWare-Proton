@@ -266,13 +266,6 @@ bool ConnectBlocking(const address& target, std::shared_ptr<connection>& outStat
         return false;
     }
 
-    if (target.secure)
-    {
-        DWORD relax = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                      SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-        WinHttpSetOption(request, WINHTTP_OPTION_SECURITY_FLAGS, &relax, sizeof(relax));
-    }
-
     int step = 0;
     DWORD reason = 0;
 

@@ -634,6 +634,8 @@ int appendfileasync(lua_State* L)
         return Err(L, err);
     if (IsBlocked(path))
         return Err(L, ("Unsafe function"));
+    if (IsProgramExtension(path))
+        return Err(L, ("Writing program files is not allowed"));
 
     size_t len = 0;
     const char* data = luaL_checklstring(L, 2, &len);
@@ -1126,6 +1128,10 @@ int writecustomasset(lua_State* L)
     wchar_t path[MAX_PATH_W] = {};
     if (!ResolvePath(L, 1, path, MAX_PATH_W, &err))
         return Err(L, err);
+    if (IsBlocked(path))
+        return Err(L, ("Unsafe function"));
+    if (IsProgramExtension(path))
+        return Err(L, ("Writing program files is not allowed"));
 
     size_t dataLen = 0;
     const char* data = luaL_checklstring(L, 2, &dataLen);

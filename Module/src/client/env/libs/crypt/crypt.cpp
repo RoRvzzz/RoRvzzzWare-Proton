@@ -1437,7 +1437,7 @@ int getfunctionhash(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TFUNCTION);
 
-    const auto closure = clvalue(L->top - 1);
+    const auto closure = clvalue(luaA_toobject(L, 1));
 
     if (closure->isC)
     {

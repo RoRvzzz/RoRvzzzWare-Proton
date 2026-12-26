@@ -562,6 +562,7 @@ int debug_setconstant(lua_State* L)
         return 0;
     }
     setobj2s(L, k, luaA_toobject(L, 3));
+    luaC_barrier(L, p, k);
     return 0;
 }
 int debug_getprotos(lua_State* L)
@@ -584,7 +585,12 @@ int debug_getprotos(lua_State* L)
     if (!p)
         luaL_argerror(L, 1, ("invalid Lua function"));
 
-    const int ownerIdx = 1;
+    int ownerIdx = 1;
+    if (Func && lua_isnumber(L, 1))
+    {
+        Closures::push_closure(L, Func);
+        ownerIdx = lua_gettop(L);
+    }
 
     lua_createtable(L, p->sizep, 0);
     if (!active)
@@ -606,6 +612,7 @@ int debug_getprotos(lua_State* L)
             if (!proto)
                 continue;
             Closure* pcl = luaF_newLclosure(L, proto->nups, Func ? Func->env : L->gt, proto);
+            lua_rawcheckstack(L, 1);
             luaC_threadbarrier(L);
             setclvalue(L, L->top, pcl);
             L->top++;
@@ -970,6 +977,7 @@ int debug_setstack(lua_State* L)
     {
         luaL_argerror(L, arg + 3, ("invalid value"));
     }
+    luaC_threadbarrier(target);
     setobj2s(target, slot, new_value);
     return 0;
 }
@@ -1150,7 +1158,11 @@ int debug_setinfo(lua_State* L)
         size_t len = 0;
         const char* src = luaL_checklstring(L, -1, &len);
         if (src && len > 0)
-            p->source = luaS_newlstr(L, src, len);
+        {
+            TString* source = luaS_newlstr(L, src, len);
+            p->source = source;
+            luaC_objbarrier(L, p, source);
+        }
         modified = 1;
     }
     lua_pop(L, 1);
@@ -1174,7 +1186,11 @@ int debug_setinfo(lua_State* L)
         size_t len = 0;
         const char* name = luaL_checklstring(L, -1, &len);
         if (name && len > 0)
-            p->debugname = luaS_newlstr(L, name, len);
+        {
+            TString* debugname = luaS_newlstr(L, name, len);
+            p->debugname = debugname;
+            luaC_objbarrier(L, p, debugname);
+        }
         modified = 1;
     }
     lua_pop(L, 1);

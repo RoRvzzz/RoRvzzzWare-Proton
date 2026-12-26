@@ -30,7 +30,7 @@ void Yielding::RunYield()
         {
             s_lastForcedGc = now;
             const ULONGLONG start = GetTickCount64();
-            luaC_fullgc(Shared::ExploitThread);
+            lua_gc(Shared::ExploitThread, LUA_GCSTEP, 32);
             const ULONGLONG took = GetTickCount64() - start;
             if (took >= 50)
                 LOGF("Yielding", "periodic GC took %llu ms", took);
