@@ -18,11 +18,6 @@ constexpr size_t JOB_SCAN = 64;
 constexpr size_t ARBITER_TO_DATAMODEL = 0x1F0;
 constexpr size_t CHILDREN = 0x70;
 constexpr size_t SCRIPT_CONTEXT_FROM_CHILD = 0x440;
-constexpr size_t REQUIRE_BYPASS = 0xBC4;
-constexpr size_t STATE_MODE = 0x15E8;
-constexpr size_t LUA_STATE_SLOTS[2] = {0x418, 0x708};
-constexpr size_t LUA_STATE_GLOBAL = 0x68;
-constexpr size_t GLOBAL_DET_FLAGS = 0x628;
 constexpr uint32_t PING_HEALTHY = 0x7;
 
 std::atomic<bool> g_ctx_found{false};
@@ -33,8 +28,9 @@ std::atomic<uint32_t> g_lua_flags1{0};
 std::atomic<uint32_t> g_ping_mask{0};
 std::atomic<uint32_t> g_fixes_applied{0};
 
-bool committed(uintptr_t addr, size_t size) {
-    if (addr == 0) return false;
+bool committed_rw(uintptr_t addr, size_t size, bool& already_writable) {
+    already_writable = false;
+    if (addr < 0x10000 || addr > 0x00007FFFFFFFFFFFULL) return false;
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi)) {
         return false;
@@ -42,45 +38,72 @@ bool committed(uintptr_t addr, size_t size) {
     if (mbi.State != MEM_COMMIT || mbi.RegionSize == 0) return false;
     uintptr_t start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
     uintptr_t end = start + mbi.RegionSize;
-    return addr >= start && (addr + size) >= addr && (addr + size) <= end && mbi.Protect != PAGE_NOACCESS;
+    if (!(addr >= start && (addr + size) >= addr && (addr + size) <= end)) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    DWORD prot = mbi.Protect & 0xFF;
+    already_writable = (prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+                        prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
+    return true;
+}
+
+bool committed(uintptr_t addr, size_t size) {
+    bool unused = false;
+    return committed_rw(addr, size, unused);
+}
+
+bool safe_copy_in(uintptr_t addr, void* out, size_t size) {
+    if (!committed(addr, size)) return false;
+    __try {
+        std::memcpy(out, reinterpret_cast<const void*>(addr), size);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool safe_copy_out(uintptr_t addr, const void* in, size_t size) {
+    bool writable = false;
+    if (!committed_rw(addr, size, writable)) return false;
+    if (writable) {
+        __try {
+            std::memcpy(reinterpret_cast<void*>(addr), in, size);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<LPVOID>(addr), size, PAGE_READWRITE, &old)) return false;
+    bool ok = false;
+    __try {
+        std::memcpy(reinterpret_cast<void*>(addr), in, size);
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    DWORD tmp = 0;
+    VirtualProtect(reinterpret_cast<LPVOID>(addr), size, old, &tmp);
+    return ok;
 }
 
 bool read_u64(uintptr_t addr, uint64_t& out) {
-    if (!committed(addr, 8)) return false;
-    std::memcpy(&out, reinterpret_cast<const void*>(addr), 8);
-    return true;
+    return safe_copy_in(addr, &out, 8);
 }
 
 bool read_u32(uintptr_t addr, uint32_t& out) {
-    if (!committed(addr, 4)) return false;
-    std::memcpy(&out, reinterpret_cast<const void*>(addr), 4);
-    return true;
+    return safe_copy_in(addr, &out, 4);
 }
 
 bool read_u8(uintptr_t addr, uint8_t& out) {
-    if (!committed(addr, 1)) return false;
-    std::memcpy(&out, reinterpret_cast<const void*>(addr), 1);
-    return true;
+    return safe_copy_in(addr, &out, 1);
 }
 
 bool write_u8(uintptr_t addr, uint8_t value) {
-    if (!committed(addr, 1)) return false;
-    DWORD old = 0;
-    if (!VirtualProtect(reinterpret_cast<LPVOID>(addr), 1, PAGE_READWRITE, &old)) return false;
-    std::memcpy(reinterpret_cast<void*>(addr), &value, 1);
-    DWORD tmp = 0;
-    VirtualProtect(reinterpret_cast<LPVOID>(addr), 1, old, &tmp);
-    return true;
+    return safe_copy_out(addr, &value, 1);
 }
 
 bool write_u32(uintptr_t addr, uint32_t value) {
-    if (!committed(addr, 4)) return false;
-    DWORD old = 0;
-    if (!VirtualProtect(reinterpret_cast<LPVOID>(addr), 4, PAGE_READWRITE, &old)) return false;
-    std::memcpy(reinterpret_cast<void*>(addr), &value, 4);
-    DWORD tmp = 0;
-    VirtualProtect(reinterpret_cast<LPVOID>(addr), 4, old, &tmp);
-    return true;
+    return safe_copy_out(addr, &value, 4);
 }
 
 uintptr_t decrypt_lua_state(uintptr_t slot_addr, uint64_t raw) {
@@ -93,8 +116,8 @@ uintptr_t decrypt_lua_state(uintptr_t slot_addr, uint64_t raw) {
 bool plausible_script_context(uintptr_t ctx) {
     uint8_t bypass = 0;
     uint32_t mode = 0;
-    if (!read_u8(ctx + REQUIRE_BYPASS, bypass)) return false;
-    if (!read_u32(ctx + STATE_MODE, mode)) return false;
+    if (!read_u8(ctx + profile::REQUIRE_BYPASS, bypass)) return false;
+    if (!read_u32(ctx + profile::STATE_MODE, mode)) return false;
     return bypass <= 1 && mode <= 16;
 }
 
@@ -109,45 +132,26 @@ void tick() {
     g_ctx_found.store(true, std::memory_order_release);
 
     uint8_t bypass = 0;
-    if (read_u8(ctx + REQUIRE_BYPASS, bypass)) {
-        if (bypass == 1) {
-            if (write_u8(ctx + REQUIRE_BYPASS, 0)) {
-                bypass = 0;
-                g_fixes_applied.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
+    if (read_u8(ctx + profile::REQUIRE_BYPASS, bypass)) {
         g_req_bypass.store(bypass, std::memory_order_release);
     }
 
     uint32_t mode = 0;
-    if (read_u32(ctx + STATE_MODE, mode)) {
-        if (mode >= 3) {
-            if (write_u32(ctx + STATE_MODE, 1)) {
-                mode = 1;
-                g_fixes_applied.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
+    if (read_u32(ctx + profile::STATE_MODE, mode)) {
         g_state_mode.store(mode, std::memory_order_release);
     }
 
     for (size_t idx = 0; idx < 2; ++idx) {
-        size_t slot_off = LUA_STATE_SLOTS[idx];
+        size_t slot_off = profile::LUA_STATE_SLOTS[idx];
         uintptr_t slot_addr = ctx + slot_off;
         uint64_t raw = 0;
         if (!read_u64(slot_addr, raw)) continue;
         uintptr_t lua_state = decrypt_lua_state(slot_addr, raw);
         uint64_t global = 0;
-        if (!read_u64(lua_state + LUA_STATE_GLOBAL, global)) continue;
-        uintptr_t flags_addr = static_cast<uintptr_t>(global) + GLOBAL_DET_FLAGS;
+        if (!read_u64(lua_state + profile::LUA_STATE_GLOBAL, global)) continue;
+        uintptr_t flags_addr = static_cast<uintptr_t>(global) + profile::GLOBAL_DET_FLAGS;
         uint32_t flags = 0;
         if (!read_u32(flags_addr, flags)) continue;
-        uint32_t wanted = flags | (PING_HEALTHY << 28);
-        if (wanted != flags) {
-            if (write_u32(flags_addr, wanted)) {
-                flags = wanted;
-                g_fixes_applied.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
         if (idx == 0)
             g_lua_flags0.store(flags, std::memory_order_release);
         else

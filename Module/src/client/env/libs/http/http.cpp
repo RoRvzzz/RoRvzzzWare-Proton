@@ -243,7 +243,21 @@ module::core::environment::parsed_url_t module::core::environment::c_http::parse
     if (colon != std::string::npos)
     {
         p.host = host_port.substr(0, colon);
-        p.port = std::stoi(host_port.substr(colon + 1));
+        try
+        {
+            const int parsedPort = std::stoi(host_port.substr(colon + 1));
+            if (parsedPort <= 0 || parsedPort > 65535)
+            {
+                p.host.clear();
+                return p;
+            }
+            p.port = parsedPort;
+        }
+        catch (...)
+        {
+            p.host.clear();
+            return p;
+        }
     }
     else
     {

@@ -44,24 +44,61 @@ void emu_probe_dispatch(const ProbeFrame* frame);
 void emu_probe_trampoline();
 }
 
+bool safe_read_mem(uint64_t at, void* dst, size_t len) {
+    if (at < 0x10000 || at > 0x00007FFFFFFFFFFFULL || !dst || len == 0) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(at), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    uintptr_t start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    uintptr_t end = start + mbi.RegionSize;
+    if (at < start || (at + len) < at || (at + len) > end) return false;
+    __try {
+        std::memcpy(dst, reinterpret_cast<const void*>(at), len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool safe_write_mem(uint64_t at, const void* src, size_t len) {
+    if (at < 0x10000 || at > 0x00007FFFFFFFFFFFULL || !src || len == 0) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(at), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    DWORD prot = mbi.Protect & 0xFF;
+    if (prot != PAGE_READWRITE && prot != PAGE_WRITECOPY && prot != PAGE_EXECUTE_READWRITE &&
+        prot != PAGE_EXECUTE_WRITECOPY) {
+        return false;
+    }
+    uintptr_t start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    uintptr_t end = start + mbi.RegionSize;
+    if (at < start || (at + len) < at || (at + len) > end) return false;
+    __try {
+        std::memcpy(reinterpret_cast<void*>(at), src, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 uint64_t read_u64(uint64_t at) {
     uint64_t v = 0;
-    std::memcpy(&v, reinterpret_cast<const void*>(at), 8);
+    safe_read_mem(at, &v, 8);
     return v;
 }
 
 uint32_t read_u32(uint64_t at) {
     uint32_t v = 0;
-    std::memcpy(&v, reinterpret_cast<const void*>(at), 4);
+    safe_read_mem(at, &v, 4);
     return v;
 }
 
 void write_u64(uint64_t at, uint64_t v) {
-    std::memcpy(reinterpret_cast<void*>(at), &v, 8);
+    safe_write_mem(at, &v, 8);
 }
 
 void write_u32(uint64_t at, uint32_t v) {
-    std::memcpy(reinterpret_cast<void*>(at), &v, 4);
+    safe_write_mem(at, &v, 4);
 }
 
 __declspec(noinline) size_t WINAPI cb_a() {
@@ -100,7 +137,7 @@ bool handle_challenge(CONTEXT* cx) {
     uint8_t digest[32]{};
     if (!hash(buf + 0x20, 0xA0, digest)) return false;
     std::memcpy(buf, digest, 32);
-    std::memcpy(reinterpret_cast<void*>(cx->R9), buf, sizeof(buf));
+    if (!safe_write_mem(cx->R9, buf, sizeof(buf))) return false;
     write_u32(len_slot, CHALLENGE_CAP);
     return true;
 }
@@ -128,7 +165,7 @@ void handle_timing(CONTEXT* cx) {
     uint64_t span = last - first;
     ds[6] = std::max<uint64_t>((mid - first) / 10, 1);
     ds[7] = std::max<uint64_t>(span * 45 / 100, 1);
-    std::memcpy(reinterpret_cast<void*>(cx->Rcx), ds, sizeof(ds));
+    safe_write_mem(cx->Rcx, ds, sizeof(ds));
 }
 
 bool handle_callbacks(CONTEXT* cx) {
@@ -141,8 +178,7 @@ bool handle_callbacks(CONTEXT* cx) {
 
 bool handle_banner(CONTEXT* cx) {
     if (!cx || cx->Rcx == 0) return false;
-    std::memcpy(reinterpret_cast<void*>(cx->Rcx + 0x20), BANNER, BANNER_LEN);
-    return true;
+    return safe_write_mem(cx->Rcx + 0x20, BANNER, BANNER_LEN);
 }
 
 bool handle_records(CONTEXT* cx) {
@@ -224,14 +260,19 @@ LONG CALLBACK veh_filter(EXCEPTION_POINTERS* pointers) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
-    uint64_t ret = read_u64(cx->Rsp);
+    uint64_t ret = 0;
+    if (!safe_read_mem(cx->Rsp, &ret, sizeof(ret))) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     uint64_t base = reinterpret_cast<uintptr_t>(state::base());
     uint64_t lo = base + profile::TEXT_RVA;
     uint64_t hi = base + profile::TEXT_MAP;
     if (ret < lo || ret + sizeof(FAULT_PROLOG) > hi) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if (std::memcmp(reinterpret_cast<const void*>(ret), FAULT_PROLOG, sizeof(FAULT_PROLOG)) != 0) {
+    uint8_t prolog[sizeof(FAULT_PROLOG)]{};
+    if (!safe_read_mem(ret, prolog, sizeof(prolog)) ||
+        std::memcmp(prolog, FAULT_PROLOG, sizeof(FAULT_PROLOG)) != 0) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 

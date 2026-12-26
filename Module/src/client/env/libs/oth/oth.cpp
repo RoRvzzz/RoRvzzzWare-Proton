@@ -123,13 +123,9 @@ static void CleanupTrampolineCallState(lua_State* L, TrampolineCallState& st)
     }
     if (st.changedTls)
     {
-        const uintptr_t identityPtr =
-            Roblox::GetIdentityStruct(*reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr));
+        const uintptr_t identityPtr = Utils::ResolveIdentityStructSafe();
         if (identityPtr)
-        {
-            *reinterpret_cast<uint64_t*>(identityPtr) = st.oldTlsIdentity;
-            *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities) = st.oldTlsCaps;
-        }
+            Utils::WriteIdentityCapsSafe(identityPtr, st.oldTlsIdentity, st.oldTlsCaps);
     }
 }
 
@@ -1091,16 +1087,12 @@ int tc(lua_State* L)
                                    : (0xFFFFFFFFFFFFFF00ULL | Roblox::GetCapabilities(&requestedIdentity));
         st.changedIdentity = true;
 
-        const uintptr_t identityPtr =
-            Roblox::GetIdentityStruct(*reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr));
-        if (identityPtr)
+        const uintptr_t identityPtr = Utils::ResolveIdentityStructSafe();
+        if (identityPtr && Utils::ReadIdentityCapsSafe(identityPtr, st.oldTlsIdentity, st.oldTlsCaps))
         {
-            st.oldTlsIdentity = *reinterpret_cast<uint64_t*>(identityPtr);
-            st.oldTlsCaps = *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities);
-            *reinterpret_cast<uint64_t*>(identityPtr) = static_cast<uint64_t>(requestedIdentity);
-            *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities) =
-                st.identityThread->userdata->Capabilities;
-            st.changedTls = true;
+            if (Utils::WriteIdentityCapsSafe(identityPtr, static_cast<uint64_t>(requestedIdentity),
+                                             st.identityThread->userdata->Capabilities))
+                st.changedTls = true;
         }
     }
 

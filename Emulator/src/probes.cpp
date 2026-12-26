@@ -3,6 +3,7 @@
 #include "detlog.hpp"
 #include "hwid.hpp"
 #include "image.hpp"
+#include "init.hpp"
 #include "profile.hpp"
 #include "state.hpp"
 #include "util.hpp"
@@ -14,6 +15,9 @@
 #include <cstring>
 #include <cwchar>
 #include <mutex>
+#include <new>
+#include <unordered_map>
+#include <vector>
 
 namespace probes {
 
@@ -89,6 +93,12 @@ using Tick32Fn = DWORD(WINAPI*)();
 using SymModBaseFn = DWORD64(WINAPI*)(HANDLE, DWORD64);
 using SymFromAddrFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD64, PVOID);
 using SymFuncTblFn = PVOID(WINAPI*)(HANDLE, DWORD64);
+using CreateThreadFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD);
+using QueueWorkItemFn = BOOL(WINAPI*)(LPTHREAD_START_ROUTINE, PVOID, ULONG);
+using CreateTpWorkFn = PTP_WORK(WINAPI*)(PTP_WORK_CALLBACK, PVOID, PTP_CALLBACK_ENVIRON);
+using CloseTpWorkFn = VOID(WINAPI*)(PTP_WORK);
+using CreateTpTimerFn = PTP_TIMER(WINAPI*)(PTP_TIMER_CALLBACK, PVOID, PTP_CALLBACK_ENVIRON);
+using CloseTpTimerFn = VOID(WINAPI*)(PTP_TIMER);
 
 struct NtAnsiString {
     USHORT Length;
@@ -192,6 +202,12 @@ std::atomic<void*> g_tick32{nullptr};
 std::atomic<void*> g_sym_base{nullptr};
 std::atomic<void*> g_sym_addr{nullptr};
 std::atomic<void*> g_sym_tbl{nullptr};
+std::atomic<void*> g_create_thread{nullptr};
+std::atomic<void*> g_queue_work_item{nullptr};
+std::atomic<void*> g_create_tp_work{nullptr};
+std::atomic<void*> g_close_tp_work{nullptr};
+std::atomic<void*> g_create_tp_timer{nullptr};
+std::atomic<void*> g_close_tp_timer{nullptr};
 
 std::atomic<uint64_t> g_tick_prev_real{0};
 std::atomic<uint64_t> g_tick_prev_virt{0};
@@ -1408,6 +1424,192 @@ DWORD WINAPI tick32() {
     return r;
 }
 
+struct WrappedThreadStart {
+    LPTHREAD_START_ROUTINE fn;
+    LPVOID param;
+};
+
+DWORD WINAPI wrapped_thread_entry(LPVOID raw) {
+    auto* start = static_cast<WrappedThreadStart*>(raw);
+    LPTHREAD_START_ROUTINE fn = start->fn;
+    LPVOID param = start->param;
+    delete start;
+    init::ensure_thread_tls();
+    return fn(param);
+}
+
+HANDLE WINAPI create_thread_hook(LPSECURITY_ATTRIBUTES attrs, SIZE_T stack_size, LPTHREAD_START_ROUTINE start_addr,
+                                 LPVOID param, DWORD flags, LPDWORD tid_out) {
+    auto fn = reinterpret_cast<CreateThreadFn>(g_create_thread.load(std::memory_order_acquire));
+    if (!fn) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return nullptr;
+    }
+    if (!start_addr || !config::tls_enable()) {
+        return fn(attrs, stack_size, start_addr, param, flags, tid_out);
+    }
+    auto* ctx = new (std::nothrow) WrappedThreadStart{start_addr, param};
+    if (!ctx) {
+        return fn(attrs, stack_size, start_addr, param, flags, tid_out);
+    }
+    HANDLE h = fn(attrs, stack_size, &wrapped_thread_entry, ctx, flags, tid_out);
+    if (!h) {
+        delete ctx;
+    }
+    return h;
+}
+
+BOOL WINAPI queue_work_item_hook(LPTHREAD_START_ROUTINE func, PVOID param, ULONG flags) {
+    auto fn = reinterpret_cast<QueueWorkItemFn>(g_queue_work_item.load(std::memory_order_acquire));
+    if (!fn) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return FALSE;
+    }
+    if (!func || !config::tls_enable()) {
+        return fn(func, param, flags);
+    }
+    auto* ctx = new (std::nothrow) WrappedThreadStart{func, param};
+    if (!ctx) {
+        return fn(func, param, flags);
+    }
+    BOOL ok = fn(&wrapped_thread_entry, ctx, flags);
+    if (!ok) {
+        delete ctx;
+    }
+    return ok;
+}
+
+struct WrappedTpCtx {
+    void* fn = nullptr;
+    void* param = nullptr;
+    std::atomic<uint32_t> active{0};
+    uint64_t closed_tick = 0;
+};
+
+struct TpActiveGuard {
+    WrappedTpCtx* ctx;
+    explicit TpActiveGuard(WrappedTpCtx* c) noexcept : ctx(c) {
+        if (ctx) ctx->active.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~TpActiveGuard() {
+        if (ctx) ctx->active.fetch_sub(1, std::memory_order_acq_rel);
+    }
+};
+
+std::mutex g_tp_mu;
+std::unordered_map<void*, WrappedTpCtx*> g_tp_active;
+std::vector<WrappedTpCtx*> g_tp_retired;
+
+void retire_tp_ctx(void* obj) {
+    if (!obj) return;
+    const uint64_t now = GetTickCount64();
+    WrappedTpCtx* to_free[16]{};
+    size_t free_n = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_tp_mu);
+        auto it = g_tp_active.find(obj);
+        if (it != g_tp_active.end()) {
+            it->second->closed_tick = now;
+            g_tp_retired.push_back(it->second);
+            g_tp_active.erase(it);
+        }
+        if (g_tp_retired.size() > 64) {
+            size_t w = 0;
+            for (size_t i = 0; i < g_tp_retired.size(); ++i) {
+                WrappedTpCtx* c = g_tp_retired[i];
+                if (free_n < 16 && c->active.load(std::memory_order_acquire) == 0 &&
+                    (now - c->closed_tick) > 120000ULL) {
+                    to_free[free_n++] = c;
+                } else {
+                    g_tp_retired[w++] = c;
+                }
+            }
+            g_tp_retired.resize(w);
+        }
+    }
+    for (size_t i = 0; i < free_n; ++i) {
+        delete to_free[i];
+    }
+}
+
+VOID CALLBACK wrapped_tp_work_cb(PTP_CALLBACK_INSTANCE inst, PVOID raw, PTP_WORK work) {
+    auto* ctx = static_cast<WrappedTpCtx*>(raw);
+    if (!ctx || !ctx->fn) return;
+    TpActiveGuard guard(ctx);
+    init::ensure_thread_tls();
+    reinterpret_cast<PTP_WORK_CALLBACK>(ctx->fn)(inst, ctx->param, work);
+}
+
+VOID CALLBACK wrapped_tp_timer_cb(PTP_CALLBACK_INSTANCE inst, PVOID raw, PTP_TIMER timer) {
+    auto* ctx = static_cast<WrappedTpCtx*>(raw);
+    if (!ctx || !ctx->fn) return;
+    TpActiveGuard guard(ctx);
+    init::ensure_thread_tls();
+    reinterpret_cast<PTP_TIMER_CALLBACK>(ctx->fn)(inst, ctx->param, timer);
+}
+
+PTP_WORK WINAPI create_tp_work_hook(PTP_WORK_CALLBACK pfnwk, PVOID pv, PTP_CALLBACK_ENVIRON pcbe) {
+    auto fn = reinterpret_cast<CreateTpWorkFn>(g_create_tp_work.load(std::memory_order_acquire));
+    if (!fn) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return nullptr;
+    }
+    if (!pfnwk || !config::tls_enable()) {
+        return fn(pfnwk, pv, pcbe);
+    }
+    auto* ctx = new (std::nothrow) WrappedTpCtx{reinterpret_cast<void*>(pfnwk), pv};
+    if (!ctx) {
+        return fn(pfnwk, pv, pcbe);
+    }
+    PTP_WORK wk = fn(&wrapped_tp_work_cb, ctx, pcbe);
+    if (!wk) {
+        delete ctx;
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_tp_mu);
+        g_tp_active[wk] = ctx;
+    }
+    return wk;
+}
+
+VOID WINAPI close_tp_work_hook(PTP_WORK pwk) {
+    retire_tp_ctx(pwk);
+    auto fn = reinterpret_cast<CloseTpWorkFn>(g_close_tp_work.load(std::memory_order_acquire));
+    if (fn) fn(pwk);
+}
+
+PTP_TIMER WINAPI create_tp_timer_hook(PTP_TIMER_CALLBACK pfnti, PVOID pv, PTP_CALLBACK_ENVIRON pcbe) {
+    auto fn = reinterpret_cast<CreateTpTimerFn>(g_create_tp_timer.load(std::memory_order_acquire));
+    if (!fn) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return nullptr;
+    }
+    if (!pfnti || !config::tls_enable()) {
+        return fn(pfnti, pv, pcbe);
+    }
+    auto* ctx = new (std::nothrow) WrappedTpCtx{reinterpret_cast<void*>(pfnti), pv};
+    if (!ctx) {
+        return fn(pfnti, pv, pcbe);
+    }
+    PTP_TIMER ti = fn(&wrapped_tp_timer_cb, ctx, pcbe);
+    if (!ti) {
+        delete ctx;
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_tp_mu);
+        g_tp_active[ti] = ctx;
+    }
+    return ti;
+}
+
+VOID WINAPI close_tp_timer_hook(PTP_TIMER pti) {
+    retire_tp_ctx(pti);
+    auto fn = reinterpret_cast<CloseTpTimerFn>(g_close_tp_timer.load(std::memory_order_acquire));
+    if (fn) fn(pti);
+}
+
 }
 
 void filter_modules(void* info, uint32_t len, uintptr_t hidden) {
@@ -1581,6 +1783,12 @@ bool hook(const char* name, void* real, void** out) {
         {"SymGetModuleBase64", g_sym_base, reinterpret_cast<void*>(&sym_mod_base)},
         {"SymFromAddr", g_sym_addr, reinterpret_cast<void*>(&sym_from_addr)},
         {"SymFunctionTableAccess64", g_sym_tbl, reinterpret_cast<void*>(&sym_func_tbl)},
+        {"CreateThread", g_create_thread, reinterpret_cast<void*>(&create_thread_hook)},
+        {"QueueUserWorkItem", g_queue_work_item, reinterpret_cast<void*>(&queue_work_item_hook)},
+        {"CreateThreadpoolWork", g_create_tp_work, reinterpret_cast<void*>(&create_tp_work_hook)},
+        {"CloseThreadpoolWork", g_close_tp_work, reinterpret_cast<void*>(&close_tp_work_hook)},
+        {"CreateThreadpoolTimer", g_create_tp_timer, reinterpret_cast<void*>(&create_tp_timer_hook)},
+        {"CloseThreadpoolTimer", g_close_tp_timer, reinterpret_cast<void*>(&close_tp_timer_hook)},
     };
     for (auto& e : table) {
         if (std::strcmp(name, e.sym) == 0) {
@@ -1697,6 +1905,12 @@ uintptr_t wrapper_for(const char* symbol) {
         {"SymGetModuleBase64", reinterpret_cast<void*>(&sym_mod_base)},
         {"SymFromAddr", reinterpret_cast<void*>(&sym_from_addr)},
         {"SymFunctionTableAccess64", reinterpret_cast<void*>(&sym_func_tbl)},
+        {"CreateThread", reinterpret_cast<void*>(&create_thread_hook)},
+        {"QueueUserWorkItem", reinterpret_cast<void*>(&queue_work_item_hook)},
+        {"CreateThreadpoolWork", reinterpret_cast<void*>(&create_tp_work_hook)},
+        {"CloseThreadpoolWork", reinterpret_cast<void*>(&close_tp_work_hook)},
+        {"CreateThreadpoolTimer", reinterpret_cast<void*>(&create_tp_timer_hook)},
+        {"CloseThreadpoolTimer", reinterpret_cast<void*>(&close_tp_timer_hook)},
     };
     for (const auto& e : table) {
         if (std::strcmp(symbol, e.sym) == 0) {
@@ -1736,8 +1950,12 @@ uint64_t dr_watch_target() {
     return g_dr_target;
 }
 
+std::mutex g_dr_arm_mu;
+std::atomic<DWORD> g_dr_arm_tid{0};
+
 void arm_thread_dr(DWORD tid, uint64_t target) {
     if (!tid || !target) return;
+    std::lock_guard<std::mutex> lock(g_dr_arm_mu);
     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
     if (!h) return;
     if (SuspendThread(h) != static_cast<DWORD>(-1)) {
@@ -1756,6 +1974,8 @@ void arm_thread_dr(DWORD tid, uint64_t target) {
 DWORD WINAPI dr_arming_loop(LPVOID) {
     const DWORD self = GetCurrentThreadId();
     const DWORD pid = GetCurrentProcessId();
+    state::add_hidden_tid(self);
+    g_dr_arm_tid.store(self, std::memory_order_release);
     for (;;) {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap != INVALID_HANDLE_VALUE) {
@@ -1763,8 +1983,10 @@ DWORD WINAPI dr_arming_loop(LPVOID) {
             te.dwSize = sizeof(te);
             if (Thread32First(snap, &te)) {
                 do {
-                    if (te.th32OwnerProcessID == pid && te.th32ThreadID != self)
+                    if (te.th32OwnerProcessID == pid && te.th32ThreadID != self &&
+                        !state::is_hidden_tid(te.th32ThreadID)) {
                         arm_thread_dr(te.th32ThreadID, g_dr_target);
+                    }
                 } while (Thread32Next(snap, &te));
             }
             CloseHandle(snap);
@@ -1783,12 +2005,8 @@ void start_dr_arming() {
     static std::once_flag once;
     std::call_once(once, [] {
         g_dr_target = dr_watch_target();
-        HANDLE threads[2]{};
-        for (HANDLE& t : threads) {
-            t = CreateThread(nullptr, 0, dr_arming_loop, nullptr, 0, nullptr);
-        }
-        for (const HANDLE t : threads) {
-            if (!t) continue;
+        HANDLE t = CreateThread(nullptr, 0, dr_arming_loop, nullptr, 0, nullptr);
+        if (t) {
             arm_thread_dr(GetThreadId(t), g_dr_target);
             CloseHandle(t);
         }

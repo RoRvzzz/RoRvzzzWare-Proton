@@ -38,6 +38,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         break;
     }
     case DLL_PROCESS_DETACH:
+        init::shutdown_tls();
         hooks::hook_out();
         detlog::det_close();
         services::remove();

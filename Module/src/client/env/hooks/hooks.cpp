@@ -7,6 +7,7 @@
 #include "client/env/libs/reflection/reflection.hpp"
 #include "client/env/libs/signals/signals.hpp"
 #include "core/globals.hpp"
+#include "utils/utils.hpp"
 
 #include <lapi.h>
 #include <ldebug.h>
@@ -623,18 +624,17 @@ static inline void sync_executor_tls_capabilities(lua_State* L)
     if (data->Capabilities != Shared::MaxCapabilities)
         return;
 
-    const uintptr_t identity_ptr =
-        Roblox::GetIdentityStruct(*reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr));
+    const uintptr_t identity_ptr = Utils::ResolveIdentityStructSafe();
     if (!identity_ptr)
         return;
 
-    auto* tlsId = reinterpret_cast<uint64_t*>(identity_ptr);
-    auto* tlsCaps = reinterpret_cast<uint64_t*>(identity_ptr + Offsets::Capabilities::Capabilities);
-    if (*tlsId != static_cast<uint64_t>(data->Identity) || (*tlsCaps & 0x3FULL) != 0x3FULL)
-    {
-        *tlsId = static_cast<uint64_t>(data->Identity);
-        *tlsCaps = data->Capabilities;
-    }
+    uint64_t curId = 0;
+    uint64_t curCaps = 0;
+    if (!Utils::ReadIdentityCapsSafe(identity_ptr, curId, curCaps))
+        return;
+
+    if (curId != static_cast<uint64_t>(data->Identity) || (curCaps & 0x3FULL) != 0x3FULL)
+        Utils::WriteIdentityCapsSafe(identity_ptr, static_cast<uint64_t>(data->Identity), data->Capabilities);
 }
 
 static uintptr_t InstancePtrFromValue(lua_State* L, int idx)
@@ -685,6 +685,45 @@ struct ScopedMaxCapabilities
     uint64_t oldTlsId = 0;
     uint64_t oldTlsCaps = 0;
 
+    static void WriteTlsCapsSafe(uintptr_t ptr, uint64_t id, uint64_t caps)
+    {
+        __try
+        {
+            *reinterpret_cast<uint64_t*>(ptr) = id;
+            *reinterpret_cast<uint64_t*>(ptr + Offsets::Capabilities::Capabilities) = caps;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+    }
+
+    static uintptr_t ResolveTlsIdentitySafe(uintptr_t& outId, uint64_t& outCaps)
+    {
+        __try
+        {
+            static uintptr_t cachedRaw = 0;
+            uintptr_t raw = *reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr);
+            if (!raw)
+                raw = cachedRaw;
+            if (raw)
+                cachedRaw = raw;
+            if (!raw || raw > 0xFFFFFFFFFFFFULL)
+                return 0;
+            uintptr_t idPtr = Roblox::GetIdentityStruct(raw);
+            if (!idPtr)
+                return 0;
+            outId = *reinterpret_cast<uint64_t*>(idPtr);
+            outCaps = *reinterpret_cast<uint64_t*>(idPtr + Offsets::Capabilities::Capabilities);
+            *reinterpret_cast<uint64_t*>(idPtr) = 8;
+            *reinterpret_cast<uint64_t*>(idPtr + Offsets::Capabilities::Capabilities) = MaxCapabilities;
+            return idPtr;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return 0;
+        }
+    }
+
     explicit ScopedMaxCapabilities(lua_State* state) : L(state)
     {
         if (L && L->userdata)
@@ -697,23 +736,7 @@ struct ScopedMaxCapabilities
         }
         if (Offsets::RobloxThread::IdentityPtr)
         {
-            static uintptr_t cachedRaw = 0;
-            uintptr_t raw = *reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr);
-            if (!raw)
-                raw = cachedRaw;
-            if (raw)
-                cachedRaw = raw;
-            if (raw)
-            {
-                identityPtr = Roblox::GetIdentityStruct(raw);
-                if (identityPtr)
-                {
-                    oldTlsId = *reinterpret_cast<uint64_t*>(identityPtr);
-                    oldTlsCaps = *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities);
-                    *reinterpret_cast<uint64_t*>(identityPtr) = 8;
-                    *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities) = MaxCapabilities;
-                }
-            }
+            identityPtr = ResolveTlsIdentitySafe(oldTlsId, oldTlsCaps);
         }
     }
 
@@ -726,8 +749,7 @@ struct ScopedMaxCapabilities
         }
         if (identityPtr)
         {
-            *reinterpret_cast<uint64_t*>(identityPtr) = oldTlsId;
-            *reinterpret_cast<uint64_t*>(identityPtr + Offsets::Capabilities::Capabilities) = oldTlsCaps;
+            WriteTlsCapsSafe(identityPtr, oldTlsId, oldTlsCaps);
         }
     }
 };
@@ -806,9 +828,27 @@ static void FilterPreloadAsyncList(lua_State* L, int listIdx)
     const int top = lua_gettop(L);
 
     lua_State* E = Shared::ExploitThread;
-    if (!E || E->global != L->global)
+    uintptr_t rawE = reinterpret_cast<uintptr_t>(E);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!E || rawE < 0x10000 || rawE > 0x7FFFFFFFFFFFULL ||
+        VirtualQuery(E, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || E->tt != LUA_TTHREAD || E->global != L->global)
+    {
         E = L;
+    }
+    if (!lua_checkstack(E, 4))
+        return;
     lua_State* W = lua_newthread(E);
+    if (!W)
+        return;
+    if (!lua_checkstack(W, 8))
+    {
+        lua_pop(E, 1);
+        lua_settop(L, top);
+        L->namecall = savedNamecall;
+        L->cachedslot = savedSlot;
+        return;
+    }
     {
         ScopedMaxCapabilities capGuard(W);
         lua_pushvalue(L, absList);
@@ -1111,6 +1151,8 @@ int namecall_hook(lua_State* L)
             const int res = original_namecall(L);
             if (res == 1 && lua_istable(L, -1))
             {
+                if (!lua_checkstack(L, 4))
+                    return RecordNamecallResult(L, entryNargs, res);
                 const int tblIdx = lua_gettop(L);
                 const int n = static_cast<int>(lua_objlen(L, tblIdx));
                 lua_createtable(L, n, 0);
@@ -1153,7 +1195,7 @@ int namecall_hook(lua_State* L)
     {
         RaiseIfBlocked(L, 1, key);
 
-        if (push_executor_method(L, key))
+        if (lua_checkstack(L, 5) && push_executor_method(L, key))
         {
             Closure* method = clvalue(luaA_toobject(L, -1));
             bool isHooked = false;

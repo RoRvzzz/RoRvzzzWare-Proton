@@ -70,6 +70,19 @@ uint32_t seh_read_u32(uintptr_t addr) noexcept
     }
 }
 
+static bool seh_copy_mem(void* dst, std::uintptr_t src, std::size_t size) noexcept
+{
+    __try
+    {
+        std::memcpy(dst, reinterpret_cast<const void*>(src), size);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
 template <typename T> static bool read_value(std::uintptr_t address, T& result)
 {
     static_assert(std::is_trivially_copyable_v<T>);
@@ -77,8 +90,7 @@ template <typename T> static bool read_value(std::uintptr_t address, T& result)
     if (!address || !can_read(address, sizeof(T)))
         return false;
 
-    std::memcpy(&result, reinterpret_cast<const void*>(address), sizeof(T));
-    return true;
+    return seh_copy_mem(&result, address, sizeof(T));
 }
 
 namespace Checker

@@ -23,15 +23,23 @@ static constexpr const char* kProtoProxyType = "ProtoProxy";
 static int32_t proto_instruction_hash(const Proto* p)
 {
     uint32_t h = 2166136261u;
-    if (p && p->code && p->sizecode > 0)
+    if (!p)
+        return static_cast<int32_t>(h);
+    __try
     {
-        const unsigned char* data = reinterpret_cast<const unsigned char*>(p->code);
-        const size_t n = static_cast<size_t>(p->sizecode) * sizeof(Instruction);
-        for (size_t i = 0; i < n; ++i)
+        if (p->code && p->sizecode > 0 && p->sizecode <= 1048576)
         {
-            h ^= data[i];
-            h *= 16777619u;
+            const unsigned char* data = reinterpret_cast<const unsigned char*>(p->code);
+            const size_t n = static_cast<size_t>(p->sizecode) * sizeof(Instruction);
+            for (size_t i = 0; i < n; ++i)
+            {
+                h ^= data[i];
+                h *= 16777619u;
+            }
         }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
     }
     return static_cast<int32_t>(h);
 }

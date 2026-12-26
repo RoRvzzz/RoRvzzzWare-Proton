@@ -16,5 +16,7 @@ bool shim_module_list();
 DWORD WINAPI entry(LPVOID);
 
 void hide_module(HMODULE module);
+void ensure_thread_tls();
+void shutdown_tls();
 
 }

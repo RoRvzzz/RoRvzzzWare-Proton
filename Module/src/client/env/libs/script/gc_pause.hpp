@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Windows.h>
 #include <lstate.h>
 
 #include <algorithm>
@@ -72,6 +73,13 @@ class GCPauseGuard
         g = nullptr;
     }
 
+    static void forget()
+    {
+        Shared& s = shared();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.pauses.clear();
+    }
+
   private:
     using Clock = std::chrono::steady_clock;
     static constexpr std::chrono::milliseconds kLongestGrace{1000};
@@ -101,8 +109,14 @@ class GCPauseGuard
     }
     static void resume(global_State* state, const Pause& p)
     {
-        if (state->GCthreshold == SIZE_MAX)
-            state->GCthreshold = p.saved;
+        __try
+        {
+            if (state->GCthreshold == SIZE_MAX)
+                state->GCthreshold = p.saved;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
     }
     static void watch()
     {

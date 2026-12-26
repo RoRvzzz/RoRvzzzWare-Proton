@@ -61,7 +61,7 @@ static int SetRequireBypass(lua_State* L)
     const bool Enable = lua_toboolean(L, 1) != 0;
     const uintptr_t ScriptContext = task_scheduler::GetScriptContext(Shared::LastDataModel);
     if (ScriptContext)
-        *reinterpret_cast<BOOLEAN*>(ScriptContext + Offsets::ExtraSpace::RequireBypass) = Enable ? TRUE : FALSE;
+        Utils::SafeWriteByte(ScriptContext + Offsets::ExtraSpace::RequireBypass, Enable ? TRUE : FALSE);
     return 0;
 }
 static int SetSharedGlobal(lua_State* L)

@@ -12,6 +12,7 @@
 #include "client/env/libs/oth/oth.hpp"
 #include "client/env/libs/raknet/raknet.hpp"
 #include "client/env/libs/reflection/reflection.hpp"
+#include "client/env/libs/script/gc_pause.hpp"
 #include "client/env/libs/signals/signals.hpp"
 #include "client/env/libs/websocket/websocket.hpp"
 #include "client/env/yielding/yielding.hpp"
@@ -135,6 +136,24 @@ void task_scheduler::SetThreadCapabilities(lua_State* L, int Level, uintptr_t Ca
     L->userdata->Capabilities = Capabilities;
 }
 
+static bool WriteThreadIdentityStructSafe(uintptr_t IdentityPointer, int Identity)
+{
+    __try
+    {
+        uintptr_t IdentityStructure = Roblox::GetIdentityStruct(IdentityPointer);
+        if (!IdentityStructure)
+            return false;
+        *reinterpret_cast<int32_t*>(IdentityStructure) = Identity;
+        *reinterpret_cast<uintptr_t*>(IdentityStructure + Offsets::Capabilities::Capabilities) =
+            Roblox::GetCapabilities(&Identity);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
 void task_scheduler::SetIdentity(lua_State* Thread, int Identity, bool IsInstance)
 {
     if (!Thread)
@@ -152,23 +171,16 @@ void task_scheduler::SetIdentity(lua_State* Thread, int Identity, bool IsInstanc
 
     if (IsInstance)
     {
-        try
+        __try
         {
             uintptr_t IdentityPointer = *reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr);
             if (!IdentityPointer || IdentityPointer > 0xFFFFFFFFFFFF)
             {
                 return;
             }
-            uintptr_t IdentityStructure = Roblox::GetIdentityStruct(IdentityPointer);
-            if (!IdentityStructure)
-            {
-                return;
-            }
-            *reinterpret_cast<int32_t*>(IdentityStructure) = Identity;
-            *reinterpret_cast<uintptr_t*>(IdentityStructure + Offsets::Capabilities::Capabilities) =
-                Roblox::GetCapabilities(&Identity);
+            WriteThreadIdentityStructSafe(IdentityPointer, Identity);
         }
-        catch (...)
+        __except (EXCEPTION_EXECUTE_HANDLER)
         {
         }
     }
@@ -268,23 +280,69 @@ inline lua_State* GetLuaStateForInstance(uintptr_t sc)
 static lua_CFunction g_OriginalRequireFunction = nullptr;
 static uintptr_t g_RequireScriptContext = 0;
 
+static bool SafeReadBoolByte(uintptr_t addr, BOOLEAN& out) noexcept
+{
+    if (!CheckMemory(addr))
+        return false;
+    __try
+    {
+        out = *reinterpret_cast<const BOOLEAN*>(addr);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static bool SafeWriteBoolByte(uintptr_t addr, BOOLEAN val) noexcept
+{
+    if (!CheckMemory(addr))
+        return false;
+    __try
+    {
+        *reinterpret_cast<BOOLEAN*>(addr) = val;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+struct ScopedRequireBypassGuard
+{
+    uintptr_t addr = 0;
+    BOOLEAN previous = FALSE;
+    bool active = false;
+
+    explicit ScopedRequireBypassGuard(uintptr_t bypassAddr) noexcept
+    {
+        if (bypassAddr && SafeReadBoolByte(bypassAddr, previous) && SafeWriteBoolByte(bypassAddr, TRUE))
+        {
+            addr = bypassAddr;
+            active = true;
+        }
+    }
+
+    ~ScopedRequireBypassGuard()
+    {
+        if (active)
+            SafeWriteBoolByte(addr, previous);
+    }
+};
+
 static int ScopedRequireDispatch(lua_State* L)
 {
     const bool FromExecutor = L && L->userdata && L->userdata->Identity >= 8;
-    BOOLEAN* Bypass = nullptr;
-    BOOLEAN Previous = FALSE;
-    if (FromExecutor && g_RequireScriptContext && CheckMemory(g_RequireScriptContext))
-    {
-        Bypass = reinterpret_cast<BOOLEAN*>(g_RequireScriptContext + Offsets::ExtraSpace::RequireBypass);
-        Previous = *Bypass;
-        *Bypass = TRUE;
-    }
+    const uintptr_t sc = task_scheduler::GetScriptContext(Shared::LastDataModel);
+    if (sc)
+        g_RequireScriptContext = sc;
+    const uintptr_t bypassAddr =
+        (FromExecutor && g_RequireScriptContext) ? (g_RequireScriptContext + Offsets::ExtraSpace::RequireBypass) : 0;
+    ScopedRequireBypassGuard guard(bypassAddr);
 
-    const int Results = g_OriginalRequireFunction ? g_OriginalRequireFunction(L) : 0;
-
-    if (Bypass)
-        *Bypass = Previous;
-    return Results;
+    return g_OriginalRequireFunction ? g_OriginalRequireFunction(L) : 0;
 }
 
 static void InstallScopedRequire(lua_State* L)
@@ -566,6 +624,39 @@ static void DumpLuaStackFromContext(const CONTEXT& ctx, DWORD tid)
     }
 }
 
+static bool CaptureThreadContextSafe(HANDLE hThread, DWORD contextFlags, CONTEXT& outCtx, uintptr_t* outStack,
+                                     int maxQwords, int& outCount) noexcept
+{
+    outCount = 0;
+    if (!hThread)
+        return false;
+    if (SuspendThread(hThread) == static_cast<DWORD>(-1))
+        return false;
+
+    outCtx = {};
+    outCtx.ContextFlags = contextFlags;
+    const bool gotCtx = GetThreadContext(hThread, &outCtx) != FALSE;
+    if (gotCtx && outStack && maxQwords > 0 && outCtx.Rsp > 0x10000)
+    {
+        const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(outCtx.Rsp);
+        for (int s = 0; s < maxQwords; ++s)
+        {
+            uintptr_t val = 0;
+            __try
+            {
+                val = sp[s];
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                break;
+            }
+            outStack[outCount++] = val;
+        }
+    }
+    ResumeThread(hThread);
+    return gotCtx;
+}
+
 static void StartHangWatchdogOnce()
 {
     if (g_WatchdogStarted.exchange(true))
@@ -615,25 +706,24 @@ static void StartHangWatchdogOnce()
                         OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
                     if (hThread)
                     {
-                        auto sampleRip = [&](uintptr_t& outRip, uintptr_t& outRsp, char* desc, size_t descSz)
+                        auto sampleRip = [&](uintptr_t& outRip, uintptr_t& outRsp)
                         {
-                            if (SuspendThread(hThread) != static_cast<DWORD>(-1))
+                            CONTEXT ctx{};
+                            int unused = 0;
+                            if (CaptureThreadContextSafe(hThread, CONTEXT_CONTROL, ctx, nullptr, 0, unused))
                             {
-                                CONTEXT ctx{};
-                                ctx.ContextFlags = CONTEXT_CONTROL;
-                                if (GetThreadContext(hThread, &ctx))
-                                {
-                                    outRip = static_cast<uintptr_t>(ctx.Rip);
-                                    outRsp = static_cast<uintptr_t>(ctx.Rsp);
-                                    DescribeAddress(outRip, desc, descSz);
-                                }
-                                ResumeThread(hThread);
+                                outRip = static_cast<uintptr_t>(ctx.Rip);
+                                outRsp = static_cast<uintptr_t>(ctx.Rsp);
                             }
                         };
-                        sampleRip(rip, rsp, ripDesc, sizeof(ripDesc));
+                        sampleRip(rip, rsp);
+                        if (rip)
+                            DescribeAddress(rip, ripDesc, sizeof(ripDesc));
                         Sleep(200);
                         uintptr_t rsp2 = 0;
-                        sampleRip(rip2, rsp2, rip2Desc, sizeof(rip2Desc));
+                        sampleRip(rip2, rsp2);
+                        if (rip2)
+                            DescribeAddress(rip2, rip2Desc, sizeof(rip2Desc));
                         CloseHandle(hThread);
                     }
                 }
@@ -696,77 +786,61 @@ static void StartHangWatchdogOnce()
                                                FALSE, te.th32ThreadID);
                         if (!hT)
                             continue;
-                        if (SuspendThread(hT) != static_cast<DWORD>(-1))
+                        CONTEXT tctx{};
+                        uintptr_t stackVals[512]{};
+                        int stackCount = 0;
+                        if (CaptureThreadContextSafe(hT, CONTEXT_CONTROL | CONTEXT_INTEGER, tctx, stackVals,
+                                                     (selfStart && selfEnd) ? 512 : 0, stackCount))
                         {
-                            CONTEXT tctx{};
-                            tctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-                            if (GetThreadContext(hT, &tctx))
+                            const uintptr_t tRip = static_cast<uintptr_t>(tctx.Rip);
+                            char tDesc[128]{};
+                            DescribeAddress(tRip, tDesc, sizeof(tDesc));
+
+                            char modHits[256]{};
+                            size_t hitPos = 0;
+                            if (selfStart && selfEnd)
                             {
-                                const uintptr_t tRip = static_cast<uintptr_t>(tctx.Rip);
-                                char tDesc[128]{};
-                                DescribeAddress(tRip, tDesc, sizeof(tDesc));
-
-                                char modHits[256]{};
-                                size_t hitPos = 0;
-                                if (selfStart && selfEnd && tctx.Rsp > 0x10000)
+                                for (int s = 0; s < stackCount && hitPos + 24 < sizeof(modHits); ++s)
                                 {
-                                    const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(tctx.Rsp);
-                                    for (int s = 0; s < 512 && hitPos + 24 < sizeof(modHits); ++s)
+                                    const uintptr_t val = stackVals[s];
+                                    if (val >= selfStart && val < selfEnd)
                                     {
-                                        uintptr_t val = 0;
-                                        __try
-                                        {
-                                            val = sp[s];
-                                        }
-                                        __except (EXCEPTION_EXECUTE_HANDLER)
-                                        {
-                                            break;
-                                        }
-                                        if (val >= selfStart && val < selfEnd)
-                                        {
-                                            hitPos += static_cast<size_t>(
-                                                snprintf(modHits + hitPos, sizeof(modHits) - hitPos, "+0x%llX ",
-                                                         static_cast<unsigned long long>(val - selfStart)));
-                                        }
-                                    }
-                                }
-
-                                const bool inSystemWait = strstr(tDesc, "ntdll.dll") != nullptr ||
-                                                          strstr(tDesc, "win32u.dll") != nullptr ||
-                                                          strstr(tDesc, "KERNELBASE.dll") != nullptr;
-                                if (!inSystemWait || hitPos > 0)
-                                {
-                                    if (!inSystemWait)
-                                    {
-                                        DumpLuaStackFromContext(tctx, te.th32ThreadID);
-                                        ResumeThread(hT);
-                                        Sleep(50);
-                                        uintptr_t tRip2 = tRip;
-                                        if (SuspendThread(hT) != static_cast<DWORD>(-1))
-                                        {
-                                            CONTEXT tctx2{};
-                                            tctx2.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-                                            if (GetThreadContext(hT, &tctx2))
-                                            {
-                                                tRip2 = static_cast<uintptr_t>(tctx2.Rip);
-                                                char tDesc2[128]{};
-                                                DescribeAddress(tRip2, tDesc2, sizeof(tDesc2));
-                                                LOGF("Watchdog",
-                                                     "  Thread tid=%lu rip1=%s rip2=%s [%s] moduleStack=[%s]",
-                                                     static_cast<unsigned long>(te.th32ThreadID), tDesc, tDesc2,
-                                                     (tRip == tRip2) ? "STUCK/BLOCKED" : "SPINNING", modHits);
-                                                DumpLuaStackFromContext(tctx2, te.th32ThreadID);
-                                            }
-                                        }
-                                    }
-                                    else
-                                    {
-                                        LOGF("Watchdog", "  Thread tid=%lu rip=%s moduleStack=[%s]",
-                                             static_cast<unsigned long>(te.th32ThreadID), tDesc, modHits);
+                                        hitPos += static_cast<size_t>(
+                                            snprintf(modHits + hitPos, sizeof(modHits) - hitPos, "+0x%llX ",
+                                                     static_cast<unsigned long long>(val - selfStart)));
                                     }
                                 }
                             }
-                            ResumeThread(hT);
+
+                            const bool inSystemWait = strstr(tDesc, "ntdll.dll") != nullptr ||
+                                                      strstr(tDesc, "win32u.dll") != nullptr ||
+                                                      strstr(tDesc, "KERNELBASE.dll") != nullptr;
+                            if (!inSystemWait || hitPos > 0)
+                            {
+                                if (!inSystemWait)
+                                {
+                                    DumpLuaStackFromContext(tctx, te.th32ThreadID);
+                                    Sleep(50);
+                                    CONTEXT tctx2{};
+                                    int unused2 = 0;
+                                    if (CaptureThreadContextSafe(hT, CONTEXT_CONTROL | CONTEXT_INTEGER, tctx2,
+                                                                 nullptr, 0, unused2))
+                                    {
+                                        const uintptr_t tRip2 = static_cast<uintptr_t>(tctx2.Rip);
+                                        char tDesc2[128]{};
+                                        DescribeAddress(tRip2, tDesc2, sizeof(tDesc2));
+                                        LOGF("Watchdog", "  Thread tid=%lu rip1=%s rip2=%s [%s] moduleStack=[%s]",
+                                             static_cast<unsigned long>(te.th32ThreadID), tDesc, tDesc2,
+                                             (tRip == tRip2) ? "STUCK/BLOCKED" : "SPINNING", modHits);
+                                        DumpLuaStackFromContext(tctx2, te.th32ThreadID);
+                                    }
+                                }
+                                else
+                                {
+                                    LOGF("Watchdog", "  Thread tid=%lu rip=%s moduleStack=[%s]",
+                                         static_cast<unsigned long>(te.th32ThreadID), tDesc, modHits);
+                                }
+                            }
                         }
                         CloseHandle(hT);
                     }
@@ -799,6 +873,7 @@ void Reset()
     LuaStateProxy::ResetLibraryState();
     Actor::ResetLibraryState();
     Miscellaneous::ResetLibraryState();
+    GCPauseGuard::forget();
     Oth::ResetLibrary();
 
     Shared::ExploitThread = nullptr;

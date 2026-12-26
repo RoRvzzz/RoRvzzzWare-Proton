@@ -112,19 +112,16 @@ static std::unordered_map<Closure*, Closure*> ClosureAliases;
 void ResetLibraryState()
 {
     {
-        std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+        std::scoped_lock writeLock(g_hookWriteMutex, HookRecordsMutex, NewCClosureMutex);
         HookRecords.clear();
         ClosureAliases.clear();
-    }
-    {
-        std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
         HookProtoRecords.clear();
         LuaHookDispatcherRefs.clear();
+        HookedProtos.clear();
+        ClonedProtoOrigins.clear();
+        NewCClosureRefs.clear();
+        WrappedClosures.clear();
     }
-    HookedProtos.clear();
-    ClonedProtoOrigins.clear();
-    NewCClosureRefs.clear();
-    WrappedClosures.clear();
     {
         std::lock_guard<std::mutex> lk(NamecallFramesMutex);
         NamecallFrames.clear();

@@ -671,26 +671,27 @@ void* __fastcall rakpeerReceiveHook(int64_t* _this)
     QueueNetEvent(false, packetBytes, packetSize, MEDIUM_PRIORITY, RELIABLE_ORDERED, 0);
     return packet;
 }
+static bool SafeReadPtr(uintptr_t address, uintptr_t& out);
+
 void InitializeHook(uintptr_t Peer)
 {
-    if (hooked || !Peer || !CheckMemory(Peer + 0x300))
+    if (hooked || !Peer || !RangeReadable(Peer, 0x308))
         return;
     const uintptr_t expectedVtable = ClientOffsets::RakNet::PeerVTable;
-    uintptr_t RakPeer = *reinterpret_cast<uintptr_t*>(Peer + Offsets::Raknet::RakPeer);
+    uintptr_t RakPeer = 0;
+    SafeReadPtr(Peer + Offsets::Raknet::RakPeer, RakPeer);
     uintptr_t matchedOff = Offsets::Raknet::RakPeer;
     auto hasExpectedVtable = [&](uintptr_t candidate) -> bool
     {
-        if (!candidate || !CheckMemory(candidate))
-            return false;
-        uintptr_t vt = *reinterpret_cast<uintptr_t*>(candidate);
-        return vt == expectedVtable;
+        uintptr_t vt = 0;
+        return candidate && SafeReadPtr(candidate, vt) && vt == expectedVtable;
     };
     if (!hasExpectedVtable(RakPeer))
     {
         for (uintptr_t off = 0x100; off <= 0x300; off += 8)
         {
-            uintptr_t cand = *reinterpret_cast<uintptr_t*>(Peer + off);
-            if (hasExpectedVtable(cand))
+            uintptr_t cand = 0;
+            if (SafeReadPtr(Peer + off, cand) && hasExpectedVtable(cand))
             {
                 RakPeer = cand;
                 matchedOff = off;
@@ -700,13 +701,14 @@ void InitializeHook(uintptr_t Peer)
     }
     if (!RakPeer || !CheckMemory(RakPeer))
         return;
-    void** original_vftable = *reinterpret_cast<void***>(RakPeer);
-    if (!original_vftable || !CheckMemory(reinterpret_cast<uintptr_t>(original_vftable)))
+    uintptr_t originalVftableAddr = 0;
+    if (!SafeReadPtr(RakPeer, originalVftableAddr) || !originalVftableAddr)
         return;
-    if (reinterpret_cast<uintptr_t>(original_vftable) != expectedVtable)
+    void** original_vftable = reinterpret_cast<void**>(originalVftableAddr);
+    if (originalVftableAddr != expectedVtable)
         return;
     const size_t slotCount = ClientOffsets::RakNet::VTableSlotCount;
-    if (!CheckMemory(reinterpret_cast<uintptr_t>(original_vftable + slotCount - 1)))
+    if (!RangeReadable(originalVftableAddr, sizeof(void*) * slotCount))
         return;
     void** new_vftable = new void*[slotCount];
     memcpy(new_vftable, original_vftable, sizeof(void*) * slotCount);
@@ -929,11 +931,12 @@ void HookRbxTransportConn(uintptr_t conn)
 {
     if (rbxConnHooked || !conn || !CheckMemory(conn))
         return;
-    void** origVT = *reinterpret_cast<void***>(conn);
-    if (!origVT || !CheckMemory(reinterpret_cast<uintptr_t>(origVT)))
+    uintptr_t origVTAddr = 0;
+    if (!SafeReadPtr(conn, origVTAddr) || !origVTAddr)
         return;
+    void** origVT = reinterpret_cast<void**>(origVTAddr);
     const size_t slotCount = ClientOffsets::RbxTransport::VTableSlotCount;
-    if (!CheckMemory(reinterpret_cast<uintptr_t>(origVT + slotCount - 1)))
+    if (!RangeReadable(origVTAddr, sizeof(void*) * slotCount))
         return;
     void** newVT = new void*[slotCount];
     memcpy(newVT, origVT, sizeof(void*) * slotCount);
@@ -962,14 +965,14 @@ void DiagScan(lua_State* L, uintptr_t recvJob)
     const uintptr_t rakConnVT = ClientOffsets::RbxTransport::RakNetConn::VTable;
     auto scanObj = [&](uintptr_t obj, uintptr_t maxOff)
     {
-        if (!obj || !CheckMemory(obj + maxOff))
+        if (!obj || !RangeReadable(obj, maxOff + sizeof(uintptr_t)))
             return;
         for (uintptr_t o1 = 0; o1 <= maxOff; o1 += 8)
         {
-            uintptr_t p1 = *reinterpret_cast<uintptr_t*>(obj + o1);
-            if (!p1 || !CheckMemory(p1))
+            uintptr_t p1 = 0;
+            uintptr_t vt1 = 0;
+            if (!SafeReadPtr(obj + o1, p1) || !p1 || !SafeReadPtr(p1, vt1))
                 continue;
-            uintptr_t vt1 = *reinterpret_cast<uintptr_t*>(p1);
             if (vt1 == connVT || vt1 == rakConnVT)
             {
                 HookRbxTransportConn(p1);
@@ -987,14 +990,15 @@ void DiagScan(lua_State* L, uintptr_t recvJob)
         lua_pushstring(L, "NetworkClient");
         if (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isuserdata(L, -1))
         {
-            uintptr_t nc = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, -1));
+            uintptr_t nc = 0;
+            SafeReadPtr(reinterpret_cast<uintptr_t>(lua_touserdata(L, -1)), nc);
             lua_getfield(L, -1, "FindFirstChildOfClass");
             lua_pushvalue(L, -2);
             lua_pushstring(L, "ClientReplicator");
             uintptr_t rep = 0;
             if (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isuserdata(L, -1))
             {
-                rep = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, -1));
+                SafeReadPtr(reinterpret_cast<uintptr_t>(lua_touserdata(L, -1)), rep);
             }
             if (rep)
             {

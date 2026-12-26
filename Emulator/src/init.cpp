@@ -536,6 +536,48 @@ bool init() {
     return true;
 }
 
+namespace {
+std::atomic<bool> g_tls_ready{false};
+DWORD g_tls_fls_index = FLS_OUT_OF_INDEXES;
+
+void call_tls_callback_safe(void (*cb)(PVOID, DWORD, PVOID), uint8_t* base, DWORD reason) {
+    __try {
+        cb(base, reason, nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+VOID NTAPI tls_fls_detach_cb(PVOID lpFlsData) {
+    if (!lpFlsData || !config::tls_enable() || !g_tls_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    uint8_t* base = state::base();
+    if (!base) return;
+    for (uint32_t rva : profile::TLS_RVAS) {
+        if (rva == 0) continue;
+        call_tls_callback_safe(reinterpret_cast<TlsCallback>(base + rva), base, DLL_THREAD_DETACH);
+    }
+}
+
+}
+
+void ensure_thread_tls() {
+    if (!config::tls_enable() || !g_tls_ready.load(std::memory_order_acquire)) return;
+    if (g_tls_fls_index == FLS_OUT_OF_INDEXES) return;
+    if (FlsGetValue(g_tls_fls_index) != nullptr) return;
+    FlsSetValue(g_tls_fls_index, reinterpret_cast<PVOID>(static_cast<uintptr_t>(1)));
+    uint8_t* base = state::base();
+    if (!base) return;
+    for (uint32_t rva : profile::TLS_RVAS) {
+        if (rva == 0) continue;
+        call_tls_callback_safe(reinterpret_cast<TlsCallback>(base + rva), base, DLL_THREAD_ATTACH);
+    }
+}
+
+void shutdown_tls() {
+    g_tls_ready.store(false, std::memory_order_release);
+}
+
 bool prep() {
     int expected = 0;
     if (!g_prep_once.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
@@ -547,10 +589,16 @@ bool prep() {
 
     uint8_t* base = state::base();
     if (config::tls_enable()) {
+        if (g_tls_fls_index == FLS_OUT_OF_INDEXES) {
+            g_tls_fls_index = FlsAlloc(&tls_fls_detach_cb);
+        }
+        g_tls_ready.store(true, std::memory_order_release);
+        if (g_tls_fls_index != FLS_OUT_OF_INDEXES) {
+            FlsSetValue(g_tls_fls_index, reinterpret_cast<PVOID>(static_cast<uintptr_t>(1)));
+        }
         for (uint32_t rva : profile::TLS_RVAS) {
             if (rva == 0) continue;
-            auto cb = reinterpret_cast<TlsCallback>(base + rva);
-            cb(base, DLL_THREAD_ATTACH, nullptr);
+            call_tls_callback_safe(reinterpret_cast<TlsCallback>(base + rva), base, DLL_THREAD_ATTACH);
         }
     }
 

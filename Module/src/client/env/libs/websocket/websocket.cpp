@@ -118,7 +118,17 @@ address parse(const std::string& rawUrl)
         if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos)
             return out;
 
-        out.port = static_cast<INTERNET_PORT>(std::stoul(digits));
+        try
+        {
+            const unsigned long parsedPort = std::stoul(digits);
+            if (parsedPort == 0 || parsedPort > 65535)
+                return out;
+            out.port = static_cast<INTERNET_PORT>(parsedPort);
+        }
+        catch (...)
+        {
+            return out;
+        }
     }
 
     out.host = widen(authority);

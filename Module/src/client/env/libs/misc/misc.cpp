@@ -429,18 +429,10 @@ int setthreadidentity(lua_State* L)
     L->userdata->Capabilities = caps;
 
     static uintptr_t cachedIdentityData = 0;
-    uintptr_t identityData = *reinterpret_cast<uintptr_t*>(Offsets::RobloxThread::IdentityPtr);
-    if (!identityData)
-        identityData = cachedIdentityData;
-    if (!identityData)
+    const uintptr_t identity_ptr = Utils::ResolveIdentityStructSafe(&cachedIdentityData);
+    if (!identity_ptr)
         return 0;
-    cachedIdentityData = identityData;
-    const uintptr_t identity_ptr = Roblox::GetIdentityStruct(identityData);
-    if (identity_ptr)
-    {
-        *reinterpret_cast<uint64_t*>(identity_ptr) = identity;
-        *reinterpret_cast<uint64_t*>(identity_ptr + Offsets::Capabilities::Capabilities) = caps;
-    }
+    Utils::WriteIdentityCapsSafe(identity_ptr, identity, caps);
     return 0;
 }
 int getthreadidentity(lua_State* L)

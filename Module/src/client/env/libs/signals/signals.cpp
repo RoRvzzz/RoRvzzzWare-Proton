@@ -3431,8 +3431,13 @@ void ResetLibraryState()
         g_connection_cache.clear();
     }
     g_fired_connections.clear();
+    g_disabled_slot_funcs.clear();
     g_slot_function_ref_cache.clear();
     g_slot_sweep_failed.clear();
-    RenderStepBindings.clear();
+    {
+        std::lock_guard<std::mutex> lk(RenderStepMutex);
+        RenderStepBindings.clear();
+        RenderStepBindings2.clear();
+    }
 }
 }
