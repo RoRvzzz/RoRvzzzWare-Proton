@@ -6,6 +6,8 @@
 #include "core/roblox/security/xorstr.hpp"
 #include "core/scheduler/scheduler.hpp"
 
+#include <cstring>
+#include <filesystem>
 #include <random>
 #include <thread>
 
@@ -29,23 +31,54 @@ std::string GenerateToken()
 void WriteTokenFile(const std::string& token)
 {
     char appdata[MAX_PATH]{};
-    if (!GetEnvironmentVariableA("LOCALAPPDATA", appdata, MAX_PATH) || appdata[0] == '\0')
-        return;
+    auto write_to = [&](const std::string& p) -> bool {
+        HANDLE f = CreateFileA(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE)
+            return false;
+        DWORD written = 0;
+        WriteFile(f, token.data(), static_cast<DWORD>(token.size()), &written, nullptr);
+        CloseHandle(f);
+        return true;
+    };
 
-    const std::string folder = std::string(appdata) + XORSTR("\\Orion");
-    CreateDirectoryA(folder.c_str(), nullptr);
+    bool wrote = false;
 
-    const std::string path = folder + XORSTR("\\port.token");
-    HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
+    // Primary: the Orion root captured at startup (before stealth unlinks the
+    // module). This is the only path that reliably resolves from the detached
+    // server thread under Wine/Proton, where LOCALAPPDATA is empty and the
+    // hidden module has no queryable file path.
+    if (!Shared::workspace_folder.empty())
     {
-        LOGF("Communication", "Could not write token file: %d", GetLastError());
-        return;
+        const std::string root = Shared::workspace_folder.parent_path().string();
+        wrote |= write_to(root + XORSTR("\\port.token"));
     }
 
-    DWORD written = 0;
-    WriteFile(file, token.data(), static_cast<DWORD>(token.size()), &written, nullptr);
-    CloseHandle(file);
+    if (GetEnvironmentVariableA("LOCALAPPDATA", appdata, MAX_PATH) && appdata[0] != '\0')
+    {
+        const std::string folder = std::string(appdata) + XORSTR("\\Orion");
+        CreateDirectoryA(folder.c_str(), nullptr);
+        wrote |= write_to(folder + XORSTR("\\port.token"));
+    }
+
+    // Also write the token next to this module. Under Wine/Proton the detached
+    // server thread can observe an empty LOCALAPPDATA, so the module directory
+    // is the reliable place for an on-demand client to read the port token.
+    char modPath[MAX_PATH]{};
+    HMODULE self = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&WriteTokenFile), &self) &&
+        self && GetModuleFileNameA(self, modPath, MAX_PATH))
+    {
+        char* slash = std::strrchr(modPath, '\\');
+        if (slash)
+        {
+            slash[1] = '\0';
+            wrote |= write_to(std::string(modPath) + XORSTR("port.token"));
+        }
+    }
+
+    if (!wrote)
+        LOGF("Communication", "Could not write token file: %d", GetLastError());
 }
 
 bool TokenMatches(const char* received)
