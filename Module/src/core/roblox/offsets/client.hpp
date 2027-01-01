@@ -39,7 +39,7 @@ struct debugger_result_t
 namespace ClientOffsets
 {
 const uintptr_t Print = REBASE(0x1DA7D10);
-const uintptr_t RawScheduler = REBASE(0x939DA38);
+const uintptr_t RawScheduler = REBASE(0x939FA88);
 const uintptr_t OpcodeLookupTable = REBASE(0x77EAA60);
 const uintptr_t AppdataInfoState = 0x380;
 const uintptr_t AppdataInfo = REBASE(0x151C940);
